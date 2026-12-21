@@ -1,0 +1,13 @@
+schema_version: 1
+id: passec
+menu:
+  - title: Me
+    items:
+      - title: Passwords
+        path: /passwords
+        permission: passec.read
+routes:
+  - path: /passwords
+    page: ../pages/passec/buckets.mjs
+  - regexp: ^/passwords/([^/]+)$
+    page: ../pages/passec/buckets.mjs

@@ -1,0 +1,448 @@
+const elementName = "passec-buckets-page";
+
+import api from "../../system/api.mjs";
+import { userPermissions } from "../../system/user.mjs";
+import { state, goto, setPageTitle, stylesheets } from "../../system/core.mjs";
+import { confirmDialog, promptDialog, showDialog } from "../../components/dialog.mjs";
+import { createKeyVerifier, verifyKey } from "../../libs/passec/key-verifier.mjs";
+import { decryptEventLedger, encryptEvent, replayPasswordRows } from "../../libs/passec/event-ledger.mjs";
+
+const template = document.createElement("template");
+template.innerHTML = `
+  <style>
+    :host{display:block;color:var(--text-primary)}
+    .hidden{display:none!important}
+    main{padding:14px}
+    .toolbar{display:flex;flex-wrap:wrap;gap:8px;margin:0 0 14px}
+    button{min-height:34px;padding:6px 11px;border:1px solid var(--border-subtle);border-radius:var(--radius-sm);color:var(--text-primary);background:rgba(255,255,255,.04);font:inherit;cursor:pointer}
+    button:hover{background:rgba(255,255,255,.09)}
+    button:focus-visible,input:focus-visible,select:focus-visible{outline:2px solid var(--focus-ring);outline-offset:2px}
+    table{width:100%;border-collapse:collapse}
+    th,td{padding:9px;text-align:left;vertical-align:middle;border-bottom:1px solid var(--border-subtle)}
+    .bucket-open,.password-title{padding:0;border:0;color:var(--link);background:none;text-align:left}
+    .controls{display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin:10px 0}
+    #search{width:min(360px,100%)}
+    .notice{padding:10px 12px;border:1px solid var(--border-subtle);border-radius:var(--radius-sm);color:var(--text-secondary)}
+    .actions{white-space:nowrap}
+    .tag{margin:2px;padding:2px 7px;border-radius:20px}
+    dialog-component label{display:block;margin:10px 0 4px}
+    dialog-component input{box-sizing:border-box;width:100%;min-height:36px;padding:6px 8px}
+    #history{max-height:180px;overflow:auto;margin-top:12px}
+    #history table{font-size:.9em}
+  </style>
+  <main>
+    <div class="toolbar">
+      <button id="back" class="hidden" type="button">Back to buckets</button>
+      <button id="create" type="button">New bucket</button>
+      <button id="unlock" class="hidden" type="button">Unlock</button>
+      <button id="lock" class="hidden" type="button">Lock</button>
+      <button id="enroll" class="hidden" type="button">Set key check</button>
+      <button id="add" class="hidden" type="button">Add password</button>
+      <button id="export" class="hidden" type="button">Export JSON</button>
+      <button id="export-encrypted" class="hidden" type="button">Export encrypted backup</button>
+    </div>
+    <section id="bucket-view">
+      <table><thead><tr><th>Bucket</th><th>Actions</th></tr></thead><tbody id="buckets"></tbody></table>
+      <p id="bucket-status" class="notice" role="status" hidden></p>
+    </section>
+    <section id="password-view" class="hidden">
+      <div id="status" class="notice" role="status">Unlock this bucket to view its contents.</div>
+      <div id="legacy-notice" class="notice hidden"></div>
+      <div class="controls">
+        <label for="search">Search</label><input id="search" type="search" autocomplete="off" placeholder="Title, username, password, or tag">
+        <label for="tag">Tag</label><select id="tag"><option value="">All tags</option></select>
+      </div>
+      <table><thead><tr><th>Title</th><th>Username</th><th>Tags</th><th>Actions</th></tr></thead><tbody id="passwords"></tbody></table>
+    </section>
+  </main>
+  <dialog-component title="Create password bucket" id="create-dialog">
+    <label for="new-title">Bucket title</label><input id="new-title" autocomplete="off">
+    <label for="new-key">Decryption password</label><input id="new-key" type="password" autocomplete="new-password">
+    <label for="new-key-confirm">Confirm decryption password</label><input id="new-key-confirm" type="password" autocomplete="new-password">
+    <p>A salted verifier is stored for wrong-key checks. The password itself is never sent to the server.</p>
+  </dialog-component>
+  <dialog-component title="Unlock password bucket" id="unlock-dialog">
+    <label for="unlock-key">Decryption password</label><input id="unlock-key" type="password" autocomplete="current-password">
+  </dialog-component>
+  <dialog-component title="Password entry" id="entry-dialog">
+    <label for="entry-title">Title</label><input id="entry-title">
+    <label for="entry-username">Username</label><input id="entry-username" autocomplete="off">
+    <label for="entry-password">Password</label><input id="entry-password" type="password" autocomplete="new-password">
+    <label for="entry-tags">Tags (comma separated)</label><input id="entry-tags">
+    <div id="history" class="hidden"><p>Password history</p><table><tbody id="history-rows"></tbody></table></div>
+  </dialog-component>
+`;
+
+class Element extends HTMLElement {
+  constructor() {
+    super();
+    this.attachShadow({ mode: "open" }).adoptedStyleSheets = [stylesheets.global];
+    this.shadowRoot.append(template.content.cloneNode(true));
+    this.routeBucketId = /^\/passwords\/([^/]+)$/.exec(state().path || "")?.[1] || null;
+    try { this.routeBucketId = this.routeBucketId && decodeURIComponent(this.routeBucketId); } catch {}
+    this.key = null;
+    this.events = null;
+    this.rows = [];
+    this.bucket = null;
+    this.canEdit = false;
+    this.buckets = [];
+    this.refresh = this.refresh.bind(this);
+    this.shadowRoot.getElementById("create").addEventListener("click", () => this.createBucket());
+    this.shadowRoot.getElementById("back").addEventListener("click", () => goto("/passwords"));
+    this.shadowRoot.getElementById("unlock").addEventListener("click", () => this.unlock());
+    this.shadowRoot.getElementById("lock").addEventListener("click", () => this.lock());
+    this.shadowRoot.getElementById("enroll").addEventListener("click", () => this.enrollVerifier());
+    this.shadowRoot.getElementById("add").addEventListener("click", () => this.editEntry());
+    this.shadowRoot.getElementById("export").addEventListener("click", () => this.exportDecrypted());
+    this.shadowRoot.getElementById("export-encrypted").addEventListener("click", () => this.exportEncrypted());
+    this.shadowRoot.getElementById("search").addEventListener("input", () => this.renderRows());
+    this.shadowRoot.getElementById("tag").addEventListener("change", () => this.renderRows());
+    this.shadowRoot.getElementById("buckets").addEventListener("click", event => this.bucketClicked(event));
+    this.shadowRoot.getElementById("passwords").addEventListener("click", event => this.passwordClicked(event));
+    this.updateMode();
+  }
+
+  updateMode() {
+    const inBucket = !!this.routeBucketId;
+    this.shadowRoot.getElementById("bucket-view").classList.toggle("hidden", inBucket);
+    this.shadowRoot.getElementById("password-view").classList.toggle("hidden", !inBucket);
+    this.shadowRoot.getElementById("back").classList.toggle("hidden", !inBucket);
+    this.shadowRoot.getElementById("create").classList.toggle("hidden", inBucket || !this.canEdit);
+    this.shadowRoot.getElementById("unlock").classList.toggle("hidden", !inBucket || !!this.key);
+    this.shadowRoot.getElementById("lock").classList.toggle("hidden", !inBucket || !this.key);
+    this.shadowRoot.getElementById("add").classList.toggle("hidden", !inBucket || !this.key || !this.canEdit);
+    this.shadowRoot.getElementById("export").classList.toggle("hidden", !inBucket || !this.key);
+    this.shadowRoot.getElementById("export-encrypted").classList.toggle("hidden", !inBucket || !this.canEdit);
+  }
+
+  async connectedCallback() {
+    setPageTitle(this.routeBucketId ? "Password bucket" : "Password buckets");
+    try {
+      const permissions = await userPermissions();
+      this.canEdit = permissions.includes("passec.edit");
+    } catch { this.canEdit = false; }
+    this.updateMode();
+    await this.refresh();
+    this.syncTimer = setInterval(() => this.syncEvents(), 30_000);
+    window.addEventListener("focus", this.refresh);
+  }
+
+  disconnectedCallback() {
+    clearInterval(this.syncTimer);
+    window.removeEventListener("focus", this.refresh);
+    this.lock();
+  }
+
+  async refresh() {
+    try {
+      this.buckets = await api.get("passec/buckets") || [];
+      for (const bucket of this.buckets) localStorage.removeItem(`passec-bucket-${bucket.id}-key`);
+      if (!this.routeBucketId) {
+        this.renderBuckets();
+        const status = this.shadowRoot.getElementById("bucket-status");
+        status.hidden = this.buckets.length !== 0;
+        status.textContent = "No password buckets yet.";
+        return;
+      }
+      const bucket = this.buckets.find(item => String(item.id) === String(this.routeBucketId));
+      if (!bucket) throw new Error("Bucket not found or unavailable.");
+      this.bucket = await api.get(`passec/buckets/${encodeURIComponent(this.routeBucketId)}`);
+      if (!this.bucket) throw new Error("Bucket not found or unavailable.");
+      setPageTitle(this.bucket.title || "Password bucket");
+      this.events = Array.isArray(this.bucket.items) ? this.bucket.items : [];
+      if (this.key) await this.unlockWithKey(this.key);
+    } catch (error) {
+      const message = error?.message || "Unable to load password data.";
+      if (this.routeBucketId) this.showStatus(message);
+      else {
+        const status = this.shadowRoot.getElementById("bucket-status");
+        status.hidden = false;
+        status.textContent = message;
+      }
+    }
+  }
+
+  renderBuckets() {
+    const body = this.shadowRoot.getElementById("buckets");
+    body.replaceChildren();
+    for (const bucket of [...this.buckets].sort((a,b) => String(a.title).localeCompare(String(b.title)))) {
+      const row = document.createElement("tr");
+      const title = document.createElement("td");
+      const open = document.createElement("button");
+      open.type = "button"; open.className = "bucket-open"; open.dataset.open = "";
+      open.textContent = bucket.title || "Untitled bucket";
+      title.append(open);
+      const actions = document.createElement("td");
+      if (this.canEdit) {
+        const rename = document.createElement("button");
+        rename.type = "button"; rename.dataset.rename = ""; rename.textContent = "Rename";
+        actions.append(rename);
+        const remove = document.createElement("button");
+        remove.type = "button"; remove.dataset.delete = ""; remove.textContent = "Delete";
+        actions.append(remove);
+      }
+      row.dataset.id = bucket.id;
+      row.append(title, actions);
+      body.append(row);
+    }
+  }
+
+  async bucketClicked(event) {
+    const row = event.target.closest("tr[data-id]");
+    if (!row) return;
+    const id = row.dataset.id;
+    const bucket = this.buckets.find(item => String(item.id) === id);
+    if (event.target.closest("[data-rename]")) {
+      const title = await promptDialog("Enter a new bucket title", bucket?.title || "", { title: "Rename bucket" });
+      if (title?.trim()) {
+        await api.patch(`passec/buckets/${encodeURIComponent(id)}`, { title: title.trim() });
+        await this.refresh();
+      }
+      return;
+    }
+    if (event.target.closest("[data-delete]")) {
+      if (await confirmDialog("Delete this password bucket and all its encrypted events?")) {
+        await api.del(`passec/buckets/${encodeURIComponent(id)}`);
+        await this.refresh();
+      }
+      return;
+    }
+    goto(`/passwords/${encodeURIComponent(id)}`);
+  }
+
+  createBucket() {
+    const dialog = this.shadowRoot.getElementById("create-dialog");
+    const title = this.shadowRoot.getElementById("new-title");
+    const key = this.shadowRoot.getElementById("new-key");
+    const confirm = this.shadowRoot.getElementById("new-key-confirm");
+    showDialog(dialog, {
+      show: () => { title.value = ""; key.value = ""; confirm.value = ""; title.focus(); },
+      values: () => ({ title: title.value.trim(), key: key.value, confirm: confirm.value }),
+      validate: value => !value.title ? "Enter a bucket title." : !value.key ? "Enter a decryption password." : value.key !== value.confirm ? "The decryption passwords do not match." : true,
+      ok: async value => {
+        const keyVerifier = await createKeyVerifier(value.key);
+        const bucket = await api.post("passec/buckets", { title: value.title, keyVerifier });
+        key.value = ""; confirm.value = "";
+        if (bucket?.id === undefined) throw new Error("Bucket creation did not return an ID.");
+        goto(`/passwords/${encodeURIComponent(bucket.id)}`);
+      },
+      close: () => { key.value = ""; confirm.value = ""; },
+    });
+  }
+
+  unlock() {
+    if (!this.bucket) return;
+    const dialog = this.shadowRoot.getElementById("unlock-dialog");
+    const input = this.shadowRoot.getElementById("unlock-key");
+    showDialog(dialog, {
+      show: () => { input.value = ""; input.focus(); },
+      values: () => ({ key: input.value }),
+      validate: value => value.key ? true : "Enter the bucket decryption password.",
+      ok: async value => {
+        await this.unlockWithKey(value.key);
+        input.value = "";
+      },
+      close: () => { input.value = ""; },
+    });
+  }
+
+  async unlockWithKey(key) {
+    if (this.bucket.keyVerifier && !(await verifyKey(key, this.bucket.keyVerifier))) {
+      throw new Error("Incorrect bucket password.");
+    }
+    let decoded;
+    try {
+      decoded = decryptEventLedger(this.events, key);
+    } catch {
+      throw new Error(this.bucket.keyVerifier ? "The key check passed, but the event history could not be read." : "Could not decrypt the full history. Check the key; no partial data was opened.");
+    }
+    this.key = key;
+    this.events = decoded;
+    this.rows = replayPasswordRows(decoded);
+    const legacy = !this.bucket.keyVerifier;
+    const notice = this.shadowRoot.getElementById("legacy-notice");
+    notice.classList.toggle("hidden", !legacy);
+    notice.textContent = legacy
+      ? (decoded.length ? "Legacy bucket: the full event history decrypted, but this bucket has no saved key check." : "Legacy bucket: it is empty, so this key cannot be verified against old data. You may set a key check for future unlocks.")
+      : "";
+    this.shadowRoot.getElementById("enroll").classList.toggle("hidden", !legacy || !this.canEdit);
+    this.showStatus(this.rows.length ? "" : decoded.length ? "No passwords are currently stored." : "This bucket is empty.");
+    this.updateMode();
+    this.renderRows();
+  }
+
+  lock() {
+    this.key = null;
+    this.rows = [];
+    this.events = (this.events || []).map(({ id, timestamp, content }) => ({ id, timestamp, content }));
+    this.shadowRoot.getElementById("passwords").replaceChildren();
+    this.shadowRoot.getElementById("legacy-notice").classList.add("hidden");
+    this.shadowRoot.getElementById("enroll").classList.add("hidden");
+    this.updateMode();
+    this.showStatus("Unlock this bucket to view its contents.");
+  }
+
+  async enrollVerifier() {
+    if (!this.key || !this.bucket || this.bucket.keyVerifier) return;
+    const empty = this.events.length === 0;
+    const message = empty
+      ? "This bucket has no old ciphertext, so the entered key cannot be checked. Save a verifier to check this key on future unlocks?"
+      : "The complete legacy history decrypted successfully. Save a verifier to check this key on future unlocks?";
+    if (!(await confirmDialog(message, { title: "Set bucket key check" }))) return;
+    const keyVerifier = await createKeyVerifier(this.key);
+    const result = await api.post(`passec/buckets/${encodeURIComponent(this.bucket.id)}/key-verifier`, { keyVerifier });
+    this.bucket.keyVerifier = result.keyVerifier;
+    this.shadowRoot.getElementById("enroll").classList.add("hidden");
+    this.shadowRoot.getElementById("legacy-notice").classList.add("hidden");
+  }
+
+  async syncEvents() {
+    if (!this.key || !this.bucket) return;
+    try {
+      const lastId = this.events.reduce((max, entry) => Math.max(max, Number(entry.id) || 0), 0);
+      const updates = await api.get(`passec/buckets/${encodeURIComponent(this.bucket.id)}/entries/since/${lastId}`);
+      if (!Array.isArray(updates) || updates.length === 0) return;
+      const decrypted = decryptEventLedger(updates, this.key);
+      this.events.push(...decrypted);
+      this.rows = replayPasswordRows(this.events);
+      this.renderRows();
+    } catch { this.showStatus("New bucket changes could not be decrypted. The view was not updated."); }
+  }
+
+  async saveEvent(event) {
+    const encrypted = encryptEvent(event, this.key);
+    const lastKnownId = this.events.reduce((max, entry) => Math.max(max, Number(entry.id) || 0), 0) || null;
+    const response = await api.post(`passec/buckets/${encodeURIComponent(this.bucket.id)}/entries`, { content: encrypted, lastKnownId });
+    if (!Array.isArray(response)) throw new Error("The encrypted entry was not saved.");
+    const decoded = decryptEventLedger(response, this.key);
+    this.events.push(...decoded);
+    this.rows = replayPasswordRows(this.events);
+    this.renderRows();
+  }
+
+  editEntry(row = null) {
+    if (!this.key || !this.canEdit) return;
+    const dialog = this.shadowRoot.getElementById("entry-dialog");
+    const title = this.shadowRoot.getElementById("entry-title");
+    const username = this.shadowRoot.getElementById("entry-username");
+    const password = this.shadowRoot.getElementById("entry-password");
+    const tags = this.shadowRoot.getElementById("entry-tags");
+    const history = this.shadowRoot.getElementById("history");
+    const historyRows = this.shadowRoot.getElementById("history-rows");
+    const id = row?.id || crypto.randomUUID();
+    title.value = row?.title || ""; username.value = row?.username || ""; password.value = row?.password || "";
+    tags.value = (row?.tags || []).join(", ");
+    history.classList.toggle("hidden", !row);
+    historyRows.replaceChildren();
+    if (row) {
+      const versions = this.events.filter(event => event.decrypted?.id === row.id && event.decrypted?.password).reverse();
+      for (const event of versions) {
+        const tr = document.createElement("tr");
+        const value = document.createElement("td"); value.textContent = event.decrypted.password;
+        const date = document.createElement("td"); date.textContent = String(event.timestamp || "").slice(0, 10);
+        tr.append(value, date); historyRows.append(tr);
+      }
+    }
+    showDialog(dialog, {
+      title: row ? "Edit password" : "New password",
+      show: () => title.focus(),
+      values: () => ({ title: title.value.trim(), username: username.value, password: password.value, tags: tags.value.split(",").map(tag => tag.trim()).filter(Boolean) }),
+      validate: value => value.password ? true : "Enter a password value.",
+      ok: async value => {
+        if (!row) {
+          await this.saveEvent({ type: "new", id, ...value });
+          return;
+        }
+        const changed = { type: "edit", id };
+        for (const field of ["title", "username", "password", "tags"]) {
+          if (JSON.stringify(value[field]) !== JSON.stringify(row[field] || (field === "tags" ? [] : ""))) changed[field] = value[field];
+        }
+        if (Object.keys(changed).length > 2) await this.saveEvent(changed);
+      },
+      close: () => { password.value = ""; },
+    });
+  }
+
+  async passwordClicked(event) {
+    const rowElement = event.target.closest("tr[data-id]");
+    if (!rowElement) return;
+    const row = this.rows.find(item => item.id === rowElement.dataset.id);
+    if (!row) return;
+    if (event.target.closest("[data-edit]")) {
+      this.editEntry(row);
+    } else if (event.target.closest("[data-delete]")) {
+      if (await confirmDialog("Delete this password entry?")) {
+        await this.saveEvent({ type: "del", id: row.id });
+      }
+    } else if (event.target.closest("[data-copy-password]")) {
+      await navigator.clipboard.writeText(row.password);
+      this.showStatus("Password copied to clipboard.");
+    } else if (event.target.closest("[data-copy-user]")) {
+      await navigator.clipboard.writeText(row.username || "");
+      this.showStatus("Username copied to clipboard.");
+    }
+  }
+
+  renderRows() {
+    const search = this.shadowRoot.getElementById("search").value.trim().toLowerCase();
+    const selectedTag = this.shadowRoot.getElementById("tag").value;
+    const body = this.shadowRoot.getElementById("passwords");
+    body.replaceChildren();
+    const tags = [...new Set(this.rows.flatMap(row => row.tags || []))].sort((a,b) => a.localeCompare(b));
+    const select = this.shadowRoot.getElementById("tag");
+    const old = select.value;
+    select.replaceChildren(new Option("All tags", ""), ...tags.map(tag => new Option(tag, tag)));
+    select.value = tags.includes(old) ? old : "";
+    const terms = search.split(/\s+/).filter(Boolean);
+    const visible = [...this.rows].filter(row => {
+      if (select.value && !(row.tags || []).includes(select.value)) return false;
+      const text = `${row.title} ${row.username} ${row.password} ${(row.tags || []).join(" ")}`.toLowerCase();
+      return terms.every(term => text.includes(term));
+    }).sort((a,b) => String(a.title).localeCompare(String(b.title)));
+    for (const item of visible) {
+      const tr = document.createElement("tr"); tr.dataset.id = item.id;
+      const title = document.createElement("td");
+      const edit = document.createElement("button"); edit.type = "button"; edit.dataset.edit = ""; edit.className = "password-title"; edit.textContent = item.title || "N/A"; title.append(edit);
+      const user = document.createElement("td"); user.textContent = item.username || "";
+      const tagCell = document.createElement("td"); tagCell.textContent = (item.tags || []).join(", ");
+      const actions = document.createElement("td"); actions.className = "actions";
+      const copyPassword = document.createElement("button"); copyPassword.type = "button"; copyPassword.dataset.copyPassword = ""; copyPassword.textContent = "Copy password"; actions.append(copyPassword);
+      const copyUser = document.createElement("button"); copyUser.type = "button"; copyUser.dataset.copyUser = ""; copyUser.textContent = "Copy username"; actions.append(copyUser);
+      if (this.canEdit) { const remove = document.createElement("button"); remove.type = "button"; remove.dataset.delete = ""; remove.textContent = "Delete"; actions.append(remove); }
+      tr.append(title, user, tagCell, actions); body.append(tr);
+    }
+    this.showStatus(this.rows.length ? visible.length ? "" : "No passwords match the current search." : "No passwords are currently stored.");
+  }
+
+  showStatus(message) {
+    const status = this.shadowRoot.getElementById("status");
+    status.textContent = message;
+    status.classList.toggle("hidden", !message);
+  }
+
+  downloadJson(value, filename) {
+    const blob = new Blob([JSON.stringify(value, null, 2)], { type: "application/json" });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement("a"); link.href = url; link.download = filename;
+    link.click(); URL.revokeObjectURL(url);
+  }
+
+  async exportDecrypted() {
+    if (!(await confirmDialog("This downloads decrypted password data as a plain JSON file. Store it securely and delete it when no longer needed."))) return;
+    this.downloadJson(this.rows, "passwords.json");
+  }
+
+  exportEncrypted() {
+    if (!this.bucket) return;
+    const backup = {
+      id: this.bucket.id,
+      title: this.bucket.title,
+      ...(this.bucket.keyVerifier ? { keyVerifier: this.bucket.keyVerifier } : {}),
+      items: (this.events || []).map(({ id, timestamp, content }) => ({ id, timestamp, content })),
+    };
+    this.downloadJson(backup, "passwords-encrypted.json");
+  }
+}
+
+window.customElements.define(elementName, Element);
+export { Element, elementName as name };

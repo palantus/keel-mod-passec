@@ -1,0 +1,44 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import CryptoJS from "../www/libs/passec/aes.mjs";
+import { decryptEventLedger, encryptEvent, replayPasswordRows } from "../www/libs/passec/event-ledger.mjs";
+
+const key = "a strong local bucket key";
+
+test("legacy CryptoJS event ciphertext round-trips with the compatible format", () => {
+  const content = encryptEvent({ type: "new", id: "pw-1", title: "Mail", username: "me", password: "secret", tags: [] }, key);
+  assert.match(content, /^U2FsdGVkX1/);
+  const decrypted = CryptoJS.AES.decrypt(content, key).toString(CryptoJS.enc.Utf8);
+  assert.equal(JSON.parse(decrypted).password, "secret");
+});
+
+test("legacy ciphertext salt uses Web Crypto rather than Math.random", () => {
+  const originalRandom = Math.random;
+  Math.random = () => { throw new Error("Math.random must not be used for encryption salt"); };
+  try {
+    assert.match(encryptEvent({ type: "new", id: "pw-rng", password: "secret" }, key), /^U2FsdGVkX1/);
+  } finally {
+    Math.random = originalRandom;
+  }
+});
+
+test("ledger replay applies new, edit, and delete records in event order", () => {
+  const entries = [
+    { id: 1, timestamp: "2026-01-01T00:00:00Z", content: encryptEvent({ type: "new", id: "pw-1", title: "Mail", username: "me", password: "old", tags: ["work"] }, key) },
+    { id: 2, timestamp: "2026-01-02T00:00:00Z", content: encryptEvent({ type: "edit", id: "pw-1", password: "new" }, key) },
+    { id: 3, timestamp: "2026-01-03T00:00:00Z", content: encryptEvent({ type: "new", id: "pw-2", title: "Other", username: "", password: "remove", tags: [] }, key) },
+    { id: 4, timestamp: "2026-01-04T00:00:00Z", content: encryptEvent({ type: "del", id: "pw-2" }, key) },
+  ];
+  const decrypted = decryptEventLedger(entries, key);
+  assert.equal(decrypted.length, entries.length);
+  assert.deepEqual(replayPasswordRows(decrypted), [
+    { type: "new", id: "pw-1", title: "Mail", username: "me", password: "new", tags: ["work"] },
+  ]);
+});
+
+test("ledger replay rejects any undecryptable or malformed event instead of partial success", () => {
+  const valid = { id: 1, timestamp: "2026-01-01T00:00:00Z", content: encryptEvent({ type: "new", id: "pw-1", password: "secret", tags: [] }, key) };
+  const damaged = { id: 2, timestamp: "2026-01-02T00:00:00Z", content: "not ciphertext" };
+  assert.throws(() => decryptEventLedger([valid, damaged], key));
+  assert.throws(() => decryptEventLedger([{ ...valid, content: encryptEvent({ type: "unknown", id: "pw-2" }, key) }], key));
+});
