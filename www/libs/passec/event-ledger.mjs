@@ -1,4 +1,5 @@
 import CryptoJS from "./aes.mjs";
+import { verifyKey } from "./key-verifier.mjs";
 
 function validateEvent(value) {
   if (!value || typeof value !== "object" || Array.isArray(value)) {
@@ -37,6 +38,21 @@ export function decryptEventLedger(events, key) {
     if (!plaintext) throw new TypeError("Event could not be decrypted");
     return { ...event, decrypted: validateEvent(JSON.parse(plaintext)) };
   });
+}
+
+export async function unlockEventLedger(events, key, keyVerifier) {
+  if (keyVerifier && !(await verifyKey(key, keyVerifier))) {
+    throw new Error("Incorrect bucket password.");
+  }
+  let decrypted;
+  try {
+    decrypted = decryptEventLedger(events, key);
+  } catch {
+    throw new Error(keyVerifier
+      ? "The key check passed, but the event history could not be read."
+      : "Could not decrypt the full history. Check the key; no partial data was opened.");
+  }
+  return { events: decrypted, legacy: !keyVerifier };
 }
 
 export function replayPasswordRows(events) {

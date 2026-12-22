@@ -4,8 +4,8 @@ import api from "../../system/api.mjs";
 import { userPermissions } from "../../system/user.mjs";
 import { state, goto, setPageTitle, stylesheets } from "../../system/core.mjs";
 import { confirmDialog, promptDialog, showDialog } from "../../components/dialog.mjs";
-import { createKeyVerifier, verifyKey } from "../../libs/passec/key-verifier.mjs";
-import { decryptEventLedger, encryptEvent, replayPasswordRows } from "../../libs/passec/event-ledger.mjs";
+import { createKeyVerifier } from "../../libs/passec/key-verifier.mjs";
+import { decryptEventLedger, encryptEvent, replayPasswordRows, unlockEventLedger } from "../../libs/passec/event-ledger.mjs";
 import {
   importEncryptedBackupAndRefresh,
   MAX_ENCRYPTED_BACKUP_BYTES,
@@ -263,19 +263,10 @@ class Element extends HTMLElement {
   }
 
   async unlockWithKey(key) {
-    if (this.bucket.keyVerifier && !(await verifyKey(key, this.bucket.keyVerifier))) {
-      throw new Error("Incorrect bucket password.");
-    }
-    let decoded;
-    try {
-      decoded = decryptEventLedger(this.events, key);
-    } catch {
-      throw new Error(this.bucket.keyVerifier ? "The key check passed, but the event history could not be read." : "Could not decrypt the full history. Check the key; no partial data was opened.");
-    }
+    const { events: decoded, legacy } = await unlockEventLedger(this.events, key, this.bucket.keyVerifier);
     this.key = key;
     this.events = decoded;
     this.rows = replayPasswordRows(decoded);
-    const legacy = !this.bucket.keyVerifier;
     const notice = this.shadowRoot.getElementById("legacy-notice");
     notice.classList.toggle("hidden", !legacy);
     notice.textContent = legacy

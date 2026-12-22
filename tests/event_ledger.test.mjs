@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import CryptoJS from "../www/libs/passec/aes.mjs";
-import { decryptEventLedger, encryptEvent, replayPasswordRows } from "../www/libs/passec/event-ledger.mjs";
+import { decryptEventLedger, encryptEvent, replayPasswordRows, unlockEventLedger } from "../www/libs/passec/event-ledger.mjs";
 
 const key = "a strong local bucket key";
 
@@ -41,4 +41,28 @@ test("ledger replay rejects any undecryptable or malformed event instead of part
   const damaged = { id: 2, timestamp: "2026-01-02T00:00:00Z", content: "not ciphertext" };
   assert.throws(() => decryptEventLedger([valid, damaged], key));
   assert.throws(() => decryptEventLedger([{ ...valid, content: encryptEvent({ type: "unknown", id: "pw-2" }, key) }], key));
+});
+
+test("verified bucket unlock rejects the wrong key before opening event history", async () => {
+  const { createKeyVerifier } = await import("../www/libs/passec/key-verifier.mjs");
+  const keyVerifier = await createKeyVerifier(key);
+  const events = [{ id: 1, content: encryptEvent({ type: "new", id: "pw-1", password: "secret", tags: [] }, key) }];
+
+  await assert.rejects(unlockEventLedger(events, "wrong key", keyVerifier), /Incorrect bucket password/);
+});
+
+test("legacy bucket unlock requires complete history but remains explicitly unverified", async () => {
+  const events = [{ id: 1, content: encryptEvent({ type: "new", id: "pw-1", password: "secret", tags: [] }, key) }];
+
+  const unlocked = await unlockEventLedger(events, key, null);
+  assert.equal(unlocked.legacy, true);
+  assert.equal(unlocked.events.length, 1);
+  assert.equal(unlocked.events[0].decrypted.password, "secret");
+});
+
+test("empty legacy bucket unlocks without claiming that the key was verified", async () => {
+  const unlocked = await unlockEventLedger([], key, null);
+
+  assert.equal(unlocked.legacy, true);
+  assert.deepEqual(unlocked.events, []);
 });
