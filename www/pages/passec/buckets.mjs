@@ -7,7 +7,7 @@ import { confirmDialog, promptDialog, showDialog } from "../../components/dialog
 import { createKeyVerifier, verifyKey } from "../../libs/passec/key-verifier.mjs";
 import { decryptEventLedger, encryptEvent, replayPasswordRows } from "../../libs/passec/event-ledger.mjs";
 import {
-  importEncryptedBackup,
+  importEncryptedBackupAndRefresh,
   MAX_ENCRYPTED_BACKUP_BYTES,
   parseEncryptedBackup,
 } from "../../libs/passec/backup-import.mjs";
@@ -156,7 +156,7 @@ class Element extends HTMLElement {
         const status = this.shadowRoot.getElementById("bucket-status");
         status.hidden = this.buckets.length !== 0;
         status.textContent = "No password buckets yet.";
-        return;
+        return true;
       }
       const bucket = this.buckets.find(item => String(item.id) === String(this.routeBucketId));
       if (!bucket) throw new Error("Bucket not found or unavailable.");
@@ -165,6 +165,7 @@ class Element extends HTMLElement {
       setPageTitle(this.bucket.title || "Password bucket");
       this.events = Array.isArray(this.bucket.items) ? this.bucket.items : [];
       if (this.key) await this.unlockWithKey(this.key);
+      return true;
     } catch (error) {
       const message = error?.message || "Unable to load password data.";
       if (this.routeBucketId) this.showStatus(message);
@@ -173,6 +174,7 @@ class Element extends HTMLElement {
         status.hidden = false;
         status.textContent = message;
       }
+      return false;
     }
   }
 
@@ -475,10 +477,15 @@ class Element extends HTMLElement {
         return;
       }
       status.textContent = "Importing encrypted backup…";
-      const count = await importEncryptedBackup(text, api);
-      await this.refresh();
+      const { count, refreshed } = await importEncryptedBackupAndRefresh(
+        text,
+        api,
+        () => this.refresh(),
+      );
       status.hidden = false;
-      status.textContent = `Imported ${count} encrypted bucket${count === 1 ? "" : "s"}.`;
+      status.textContent = refreshed
+        ? `Imported ${count} encrypted bucket${count === 1 ? "" : "s"}.`
+        : `Imported ${count} encrypted bucket${count === 1 ? "" : "s"}, but the list could not be refreshed. Reload before retrying.`;
     } catch (error) {
       status.hidden = false;
       status.textContent = error instanceof TypeError

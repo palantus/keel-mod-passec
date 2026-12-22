@@ -126,3 +126,12 @@ export async function importEncryptedBackup(text, api) {
   if (result?.success !== true) throw new Error("Encrypted backup import was not confirmed");
   return buckets.length;
 }
+
+export async function importEncryptedBackupAndRefresh(text, api, refresh) {
+  const count = await importEncryptedBackup(text, api);
+  try {
+    return { count, refreshed: await refresh() === true };
+  } catch {
+    return { count, refreshed: false };
+  }
+}

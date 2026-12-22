@@ -1,7 +1,11 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { encryptEvent } from "../www/libs/passec/event-ledger.mjs";
-import { importEncryptedBackup, parseEncryptedBackup } from "../www/libs/passec/backup-import.mjs";
+import {
+  importEncryptedBackup,
+  importEncryptedBackupAndRefresh,
+  parseEncryptedBackup,
+} from "../www/libs/passec/backup-import.mjs";
 
 const cipherOne = encryptEvent(
   { type: "new", id: "import-one", password: "synthetic-one", tags: [] },
@@ -118,4 +122,26 @@ test("import sends only normalized encrypted fields to the API", async () => {
     title: "Legacy vault",
     items: [{ id: 1, content: cipherOne }],
   }]);
+});
+
+test("successful import reports when refreshing the bucket list fails", async () => {
+  const result = await importEncryptedBackupAndRefresh(JSON.stringify([{
+    title: "Legacy vault",
+    items: [{ id: 1, content: cipherOne }],
+  }]), {
+    post: async () => ({ success: true }),
+  }, async () => false);
+
+  assert.deepEqual(result, { count: 1, refreshed: false });
+
+  const thrownRefresh = await importEncryptedBackupAndRefresh(JSON.stringify([{
+    title: "Legacy vault",
+    items: [{ id: 1, content: cipherOne }],
+  }]), {
+    post: async () => ({ success: true }),
+  }, async () => {
+    throw new Error("refresh failed");
+  });
+
+  assert.deepEqual(thrownRefresh, { count: 1, refreshed: false });
 });
