@@ -6,6 +6,11 @@ import { state, goto, setPageTitle, stylesheets } from "../../system/core.mjs";
 import { confirmDialog, promptDialog, showDialog } from "../../components/dialog.mjs";
 import { createKeyVerifier, verifyKey } from "../../libs/passec/key-verifier.mjs";
 import { decryptEventLedger, encryptEvent, replayPasswordRows } from "../../libs/passec/event-ledger.mjs";
+import {
+  importEncryptedBackup,
+  MAX_ENCRYPTED_BACKUP_BYTES,
+  parseEncryptedBackup,
+} from "../../libs/passec/backup-import.mjs";
 
 const template = document.createElement("template");
 template.innerHTML = `
@@ -40,6 +45,8 @@ template.innerHTML = `
       <button id="add" class="hidden" type="button">Add password</button>
       <button id="export" class="hidden" type="button">Export JSON</button>
       <button id="export-encrypted" class="hidden" type="button">Export encrypted backup</button>
+      <button id="import-encrypted" class="hidden" type="button">Import encrypted backup</button>
+      <input id="import-file" class="hidden" type="file" accept=".json,application/json" aria-label="Select encrypted PassSec backup">
     </div>
     <section id="bucket-view">
       <table><thead><tr><th>Bucket</th><th>Actions</th></tr></thead><tbody id="buckets"></tbody></table>
@@ -95,6 +102,12 @@ class Element extends HTMLElement {
     this.shadowRoot.getElementById("add").addEventListener("click", () => this.editEntry());
     this.shadowRoot.getElementById("export").addEventListener("click", () => this.exportDecrypted());
     this.shadowRoot.getElementById("export-encrypted").addEventListener("click", () => this.exportEncrypted());
+    this.shadowRoot.getElementById("import-encrypted").addEventListener("click", () => this.shadowRoot.getElementById("import-file").click());
+    this.shadowRoot.getElementById("import-file").addEventListener("change", event => {
+      const file = event.target.files?.[0];
+      event.target.value = "";
+      if (file) void this.importEncryptedFile(file);
+    });
     this.shadowRoot.getElementById("search").addEventListener("input", () => this.renderRows());
     this.shadowRoot.getElementById("tag").addEventListener("change", () => this.renderRows());
     this.shadowRoot.getElementById("buckets").addEventListener("click", event => this.bucketClicked(event));
@@ -113,6 +126,7 @@ class Element extends HTMLElement {
     this.shadowRoot.getElementById("add").classList.toggle("hidden", !inBucket || !this.key || !this.canEdit);
     this.shadowRoot.getElementById("export").classList.toggle("hidden", !inBucket || !this.key);
     this.shadowRoot.getElementById("export-encrypted").classList.toggle("hidden", !inBucket || !this.canEdit);
+    this.shadowRoot.getElementById("import-encrypted").classList.toggle("hidden", inBucket || !this.canEdit);
   }
 
   async connectedCallback() {
@@ -441,6 +455,38 @@ class Element extends HTMLElement {
       items: (this.events || []).map(({ id, timestamp, content }) => ({ id, timestamp, content })),
     };
     this.downloadJson(backup, "passwords-encrypted.json");
+  }
+
+  async importEncryptedFile(file) {
+    if (!this.canEdit) return;
+    const status = this.shadowRoot.getElementById("bucket-status");
+    const button = this.shadowRoot.getElementById("import-encrypted");
+    button.disabled = true;
+    status.hidden = false;
+    status.textContent = "Reading encrypted backup…";
+    try {
+      if (file.size > MAX_ENCRYPTED_BACKUP_BYTES) {
+        throw new TypeError("Encrypted backup file is empty or too large");
+      }
+      const text = await file.text();
+      const buckets = parseEncryptedBackup(text);
+      if (!(await confirmDialog(`Import ${buckets.length} encrypted bucket${buckets.length === 1 ? "" : "s"}? Their existing bucket keys will still be required to unlock them.`))) {
+        status.hidden = true;
+        return;
+      }
+      status.textContent = "Importing encrypted backup…";
+      const count = await importEncryptedBackup(text, api);
+      await this.refresh();
+      status.hidden = false;
+      status.textContent = `Imported ${count} encrypted bucket${count === 1 ? "" : "s"}.`;
+    } catch (error) {
+      status.hidden = false;
+      status.textContent = error instanceof TypeError
+        ? error.message
+        : "Import could not be confirmed. Refresh the bucket list before retrying.";
+    } finally {
+      button.disabled = false;
+    }
   }
 }
 

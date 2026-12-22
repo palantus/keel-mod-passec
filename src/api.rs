@@ -1,6 +1,6 @@
 use axum::{
     Extension, Json, Router,
-    extract::{Path, State},
+    extract::{DefaultBodyLimit, Path, State},
     http::StatusCode,
     routing::{get, patch, post},
 };
@@ -8,10 +8,16 @@ use keel_core::{AppState, AuthenticatedUser};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sqlx::{PgPool, Row};
+use std::collections::HashSet;
 
 use crate::KeyVerifier;
 
 type ApiResult = Result<Json<Value>, StatusCode>;
+const MAX_IMPORT_BODY_BYTES: usize = 32 * 1024 * 1024;
+const MAX_IMPORT_JSON_BYTES: usize = 16 * 1024 * 1024;
+const MAX_IMPORT_BUCKETS: usize = 100;
+const MAX_IMPORT_EVENTS: usize = 10_000;
+const MAX_IMPORT_CONTENT_BYTES: usize = 1_000_000;
 
 pub(crate) fn read_routes() -> Router<AppState> {
     Router::new()
@@ -36,6 +42,10 @@ pub(crate) fn write_routes() -> Router<AppState> {
             post(enroll_key_verifier),
         )
         .route("/passec/buckets/{id}/entries", post(append_entry))
+        .route(
+            "/passec/buckets/import",
+            post(import_json_buckets).layer(DefaultBodyLimit::max(MAX_IMPORT_BODY_BYTES)),
+        )
         .route("/passec/buckets/{id}/entries/{entry}", get(get_entry))
 }
 
@@ -66,6 +76,35 @@ struct AppendEntry {
     content: String,
     #[serde(rename = "lastKnownId")]
     last_known_id: Option<i64>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ImportJsonRequest {
+    #[serde(rename = "type")]
+    import_type: String,
+    json: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ImportedBucket {
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(rename = "keyVerifier", default)]
+    key_verifier: Option<KeyVerifier>,
+    items: Vec<ImportedEvent>,
+    #[serde(rename = "id", default)]
+    _source_id: Option<i64>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ImportedEvent {
+    id: i64,
+    content: String,
+    #[serde(rename = "timestamp", default)]
+    _timestamp: Option<String>,
 }
 
 #[derive(Clone)]
@@ -183,6 +222,131 @@ async fn delete_bucket(
     Ok(Json(json!(true)))
 }
 
+async fn import_json_buckets(
+    State(state): State<AppState>,
+    Extension(user): Extension<AuthenticatedUser>,
+    Json(input): Json<ImportJsonRequest>,
+) -> ApiResult {
+    if input.import_type != "json" {
+        return Err(StatusCode::NOT_IMPLEMENTED);
+    }
+    let buckets = parse_json_import(&input.json)?;
+    let mut transaction = state
+        .pool
+        .begin()
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    for bucket in buckets {
+        let title = bucket.title.unwrap_or_else(|| "New bucket".to_owned());
+        let new_bucket_id: i64 =
+            match bucket.key_verifier {
+                Some(verifier) => {
+                    let (version, salt, proof) = encode_verifier(verifier)?;
+                    sqlx::query_scalar(
+                        "INSERT INTO passsec_buckets \
+                     (owner_id, title, key_verifier_version, key_verifier_salt, key_verifier) \
+                     VALUES ($1, $2, $3, $4, $5) RETURNING id",
+                    )
+                    .bind(&user.id)
+                    .bind(title)
+                    .bind(version)
+                    .bind(salt)
+                    .bind(proof)
+                    .fetch_one(&mut *transaction)
+                    .await
+                }
+                None => sqlx::query_scalar(
+                    "INSERT INTO passsec_buckets (owner_id, title) VALUES ($1, $2) RETURNING id",
+                )
+                .bind(&user.id)
+                .bind(title)
+                .fetch_one(&mut *transaction)
+                .await,
+            }
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        for event in bucket.items {
+            sqlx::query("INSERT INTO passsec_entries (bucket_id, content) VALUES ($1, $2)")
+                .bind(new_bucket_id)
+                .bind(event.content)
+                .execute(&mut *transaction)
+                .await
+                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        }
+    }
+    transaction
+        .commit()
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(Json(json!({"success": true})))
+}
+
+fn parse_json_import(input: &str) -> Result<Vec<ImportedBucket>, StatusCode> {
+    if input.is_empty() || input.len() > MAX_IMPORT_JSON_BYTES {
+        return Err(StatusCode::PAYLOAD_TOO_LARGE);
+    }
+    let value: Value = serde_json::from_str(input).map_err(|_| StatusCode::BAD_REQUEST)?;
+    let source_buckets = value.as_array().ok_or(StatusCode::BAD_REQUEST)?;
+    if source_buckets.is_empty() || source_buckets.len() > MAX_IMPORT_BUCKETS {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let mut total_events = 0_usize;
+    let mut total_content_bytes = 0_usize;
+    for bucket in source_buckets {
+        let items = bucket
+            .get("items")
+            .and_then(Value::as_array)
+            .ok_or(StatusCode::BAD_REQUEST)?;
+        total_events = total_events
+            .checked_add(items.len())
+            .ok_or(StatusCode::PAYLOAD_TOO_LARGE)?;
+        if total_events > MAX_IMPORT_EVENTS {
+            return Err(StatusCode::PAYLOAD_TOO_LARGE);
+        }
+        for item in items {
+            let content = item
+                .get("content")
+                .and_then(Value::as_str)
+                .ok_or(StatusCode::BAD_REQUEST)?;
+            if content.is_empty() || content.len() > MAX_IMPORT_CONTENT_BYTES {
+                return Err(StatusCode::BAD_REQUEST);
+            }
+            total_content_bytes = total_content_bytes
+                .checked_add(content.len())
+                .ok_or(StatusCode::PAYLOAD_TOO_LARGE)?;
+            if total_content_bytes > MAX_IMPORT_JSON_BYTES {
+                return Err(StatusCode::PAYLOAD_TOO_LARGE);
+            }
+        }
+    }
+    let mut buckets: Vec<ImportedBucket> =
+        serde_json::from_value(value).map_err(|_| StatusCode::BAD_REQUEST)?;
+    for bucket in &mut buckets {
+        if bucket
+            .title
+            .as_ref()
+            .is_some_and(|title| title.chars().count() > 9999)
+            || bucket
+                .key_verifier
+                .as_ref()
+                .is_some_and(|verifier| encode_verifier(verifier.clone()).is_err())
+        {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+        let mut source_ids = HashSet::with_capacity(bucket.items.len());
+        for event in &bucket.items {
+            if event.id <= 0
+                || !source_ids.insert(event.id)
+                || event.content.is_empty()
+                || event.content.len() > MAX_IMPORT_CONTENT_BYTES
+            {
+                return Err(StatusCode::BAD_REQUEST);
+            }
+        }
+        bucket.items.sort_by_key(|event| event.id);
+    }
+    Ok(buckets)
+}
+
 async fn enroll_key_verifier(
     State(state): State<AppState>,
     Extension(user): Extension<AuthenticatedUser>,
@@ -222,7 +386,7 @@ async fn append_entry(
     Json(input): Json<AppendEntry>,
 ) -> ApiResult {
     let bucket = owned_bucket(&state.pool, id, &user.id).await?;
-    if input.content.is_empty() || input.content.len() > 1_000_000 {
+    if input.content.is_empty() || input.content.len() > MAX_IMPORT_CONTENT_BYTES {
         return Err(StatusCode::BAD_REQUEST);
     }
     let row = sqlx::query(
