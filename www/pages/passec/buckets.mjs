@@ -5,6 +5,7 @@ import { userPermissions } from "../../system/user.mjs";
 import { state, goto, setPageTitle, stylesheets } from "../../system/core.mjs";
 import { confirmDialog, promptDialog, showDialog } from "../../components/dialog.mjs";
 import { createKeyVerifier } from "../../libs/passec/key-verifier.mjs";
+import { enrollLegacyBucketKeyVerifier } from "../../libs/passec/key-enrollment.mjs";
 import { decryptEventLedger, encryptEvent, replayPasswordRows, unlockEventLedger } from "../../libs/passec/event-ledger.mjs";
 import {
   importEncryptedBackupAndRefresh,
@@ -290,15 +291,18 @@ class Element extends HTMLElement {
   }
 
   async enrollVerifier() {
-    if (!this.key || !this.bucket || this.bucket.keyVerifier) return;
-    const empty = this.events.length === 0;
-    const message = empty
-      ? "This bucket has no old ciphertext, so the entered key cannot be checked. Save a verifier to check this key on future unlocks?"
-      : "The complete legacy history decrypted successfully. Save a verifier to check this key on future unlocks?";
-    if (!(await confirmDialog(message, { title: "Set bucket key check" }))) return;
-    const keyVerifier = await createKeyVerifier(this.key);
-    const result = await api.post(`passec/buckets/${encodeURIComponent(this.bucket.id)}/key-verifier`, { keyVerifier });
-    this.bucket.keyVerifier = result.keyVerifier;
+    const enrolled = await enrollLegacyBucketKeyVerifier({
+      bucket: this.bucket,
+      events: this.events,
+      key: this.key,
+      confirm: message => confirmDialog(message, { title: "Set bucket key check" }),
+      createVerifier: createKeyVerifier,
+      saveVerifier: (id, keyVerifier) => api.post(
+        `passec/buckets/${encodeURIComponent(id)}/key-verifier`,
+        { keyVerifier },
+      ),
+    });
+    if (!enrolled) return;
     this.shadowRoot.getElementById("enroll").classList.add("hidden");
     this.shadowRoot.getElementById("legacy-notice").classList.add("hidden");
   }
