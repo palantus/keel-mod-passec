@@ -20,3 +20,7 @@ cargo test --offline --locked
 cargo clippy --offline --locked --all-targets -- -D warnings
 node --test tests/*.test.mjs
 ```
+
+## Legacy EntityStorage import
+
+Run `cargo run --offline --locked --bin import-legacy-passec -- <storage-directory> --confirm-partial` after Core users have been imported. The importer preserves source bucket and event IDs, owner IDs, titles, opaque encrypted event content, and legacy timestamps (interpreted as UTC because the source timestamp has no timezone). It is transactional and accepts exact reruns while rejecting changed destination rows. Both PassSec identity sequences are advanced without lowering an existing target sequence; the `passec` source number-sequence high-water is applied to event IDs. Unsupported PassSec properties or relationships fail closed. This is a partial import and does not migrate unrelated EntityStorage records.

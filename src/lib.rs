@@ -1,10 +1,16 @@
 mod api;
 mod key_verifier;
+mod legacy_import;
 
 use keel_core::ModuleDefinition;
 use std::sync::LazyLock;
 
 pub use key_verifier::{KeyVerifier, KeyVerifierError};
+pub use legacy_import::{
+    LegacyPassSecBucketSnapshot, LegacyPassSecConversionError, LegacyPassSecEntrySnapshot,
+    LegacyPassSecImportError, LegacyPassSecImportReport, LegacyPassSecImportSnapshot,
+    extract_legacy_passec_buckets, import_legacy_passec_buckets,
+};
 
 pub const MANIFEST_YAML: &str = include_str!("../keel.mod.yaml");
 
