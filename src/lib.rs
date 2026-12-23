@@ -2,7 +2,7 @@ mod api;
 mod key_verifier;
 mod legacy_import;
 
-use keel_core::ModuleDefinition;
+use keel_core::{DataTypeDefinition, ModuleDefinition};
 use std::sync::LazyLock;
 
 pub use key_verifier::{KeyVerifier, KeyVerifierError};
@@ -28,6 +28,17 @@ pub fn module_definition() -> ModuleDefinition {
         Some("passec.read"),
     )
     .with_permission_routes("passec.edit", api::write_routes())
+    .with_data_type(
+        DataTypeDefinition::new(
+            "passec-bucket",
+            "Password bucket",
+            "passec/buckets",
+            "id",
+            "title",
+        )
+        .with_ui_path("passwords")
+        .with_permission("passec.read"),
+    )
     .with_migrations(&MIGRATOR)
     .with_web_assets(std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("www"))
 }
