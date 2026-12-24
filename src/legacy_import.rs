@@ -33,6 +33,9 @@ pub enum LegacyPassSecConversionError {
     InvalidBucket { id: u64, field: &'static str },
     InvalidEntry { id: u64, field: &'static str },
     UnsupportedRelation { id: u64 },
+    UnsupportedTag { id: u64 },
+    UnsupportedHistory { id: u64 },
+    UnsupportedBlob { id: u64 },
     DuplicateIdentifier { entity: &'static str },
 }
 
@@ -47,6 +50,15 @@ impl fmt::Display for LegacyPassSecConversionError {
             }
             Self::UnsupportedRelation { id } => {
                 write!(formatter, "PassSec entity {id} has an unsupported relation")
+            }
+            Self::UnsupportedTag { id } => {
+                write!(formatter, "PassSec entity {id} has an unsupported tag")
+            }
+            Self::UnsupportedHistory { id } => {
+                write!(formatter, "PassSec entity {id} has unsupported history")
+            }
+            Self::UnsupportedBlob { id } => {
+                write!(formatter, "PassSec entity {id} has an unsupported blob")
             }
             Self::DuplicateIdentifier { entity } => {
                 write!(
@@ -65,6 +77,32 @@ pub fn extract_legacy_passec_buckets(
 ) -> Result<LegacyPassSecImportSnapshot, LegacyPassSecConversionError> {
     let bucket_ids = ids_with_tag(source, "passec-bucket");
     let entry_ids = ids_with_tag(source, "passec-entry");
+    for id in bucket_ids.union(&entry_ids) {
+        let expected_tag = if bucket_ids.contains(id) && !entry_ids.contains(id) {
+            "passec-bucket"
+        } else if entry_ids.contains(id) && !bucket_ids.contains(id) {
+            "passec-entry"
+        } else {
+            return Err(LegacyPassSecConversionError::UnsupportedTag { id: *id });
+        };
+        if source
+            .tags
+            .get(id)
+            .is_none_or(|tags| tags.len() != 1 || !tags.contains(expected_tag))
+        {
+            return Err(LegacyPassSecConversionError::UnsupportedTag { id: *id });
+        }
+        if source
+            .history
+            .get(id)
+            .is_some_and(|history| !history.is_empty())
+        {
+            return Err(LegacyPassSecConversionError::UnsupportedHistory { id: *id });
+        }
+        if source.blobs.contains(id) {
+            return Err(LegacyPassSecConversionError::UnsupportedBlob { id: *id });
+        }
+    }
     let mut owners = BTreeMap::new();
     let mut parents = BTreeMap::new();
     for relation in &source.relations {
