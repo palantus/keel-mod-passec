@@ -27,6 +27,7 @@ pub fn module_definition() -> ModuleDefinition {
         api::read_routes(),
         Some("passec.read"),
     )
+    .with_version(env!("CARGO_PKG_VERSION"))
     .with_permission_routes("passec.edit", api::write_routes())
     .with_data_type(
         DataTypeDefinition::new(
