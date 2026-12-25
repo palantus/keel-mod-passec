@@ -28,6 +28,7 @@ pub fn module_definition() -> ModuleDefinition {
         Some("passec.read"),
     )
     .with_version(env!("CARGO_PKG_VERSION"))
+    .with_openapi_fragment(include_str!("api/openapi.yaml"))
     .with_permission_routes("passec.edit", api::write_routes())
     .with_data_type(
         DataTypeDefinition::new(
