@@ -11,6 +11,7 @@ import { confirmDialog, promptDialog, showDialog } from "../../components/dialog
 import { createKeyVerifier } from "../../libs/passec/key-verifier.mjs";
 import { enrollLegacyBucketKeyVerifier } from "../../libs/passec/key-enrollment.mjs";
 import { readCachedBucketKey, writeCachedBucketKey } from "../../libs/passec/key-cache.mjs";
+import { buildTagEditEvents } from "../../libs/passec/bulk-actions.mjs";
 import { decryptEventLedger, encryptEvent, replayPasswordRows, unlockEventLedger } from "../../libs/passec/event-ledger.mjs";
 import {
   importEncryptedBackupAndRefresh,
@@ -34,6 +35,8 @@ template.innerHTML = `
     #search{width:min(340px,100%);margin:0}
     #unlock-key-label{white-space:nowrap}
     #entry-tags-label{white-space:nowrap}
+    .row-select,#select-all-passwords{width:18px;height:18px;min-height:0;margin:0}
+    #bulk-actions{display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin:10px 0}
     #unlock-cache-option{display:flex;align-items:center;gap:8px;margin-top:12px}
     #unlock-cache-option label{display:inline;margin:0}
     #unlock-cache-option input{flex:0 0 auto;width:18px;height:18px;min-height:0;margin:0;padding:0}
@@ -51,6 +54,7 @@ template.innerHTML = `
     <action-bar-item id="unlock" class="hidden">Unlock</action-bar-item>
     <action-bar-item id="lock" class="hidden">Lock</action-bar-item>
     <action-bar-item id="add" class="hidden">Add password</action-bar-item>
+    <action-bar-item id="multi-select" class="hidden">Multi select</action-bar-item>
     <action-bar-item id="options-menu" class="hidden">
       <action-bar-menu label="Options">
         <button id="enroll" class="hidden" type="button">Set key check</button>
@@ -71,9 +75,15 @@ template.innerHTML = `
         <label for="tag">Filter by tag</label><select id="tag"><option value="">All tags</option></select>
         <label for="search">Search</label><input id="search" autocomplete="off" type="search" placeholder="Search passwords">
       </div>
+      <div id="bulk-actions" class="hidden" role="group" aria-label="Selected password actions">
+        <span id="selection-count" aria-live="polite">0 selected</span>
+        <button type="button" data-bulk-action="delete" disabled>Delete selected</button>
+        <button type="button" data-bulk-action="add-tag" disabled>Tag selected</button>
+        <button type="button" data-bulk-action="remove-tag" disabled>Untag selected</button>
+      </div>
       <div id="status" class="notice" role="status">Unlock this bucket to view its contents.</div>
       <div id="legacy-notice" class="notice hidden"></div>
-      <data-table><table id="passwords-table"><thead><tr><th>Title</th><th>Username</th><th>Tags</th><th>Actions</th></tr></thead><tbody id="passwords"></tbody></table></data-table>
+      <data-table><table id="passwords-table"><thead><tr><th id="selection-heading" class="hidden"><input id="select-all-passwords" type="checkbox" aria-label="Select all visible passwords"></th><th>Title</th><th>Username</th><th>Tags</th><th>Actions</th></tr></thead><tbody id="passwords"></tbody></table></data-table>
     </section>
   </main>
   <dialog-component title="Create password bucket" id="create-dialog">
@@ -111,6 +121,10 @@ class Element extends HTMLElement {
     this.rows = [];
     this.bucket = null;
     this.canEdit = false;
+    this.selectionMode = false;
+    this.selectedIds = new Set();
+    this.visibleRowIds = [];
+    this.bulkBusy = false;
     this.buckets = [];
     this.refresh = this.refresh.bind(this);
     this.shadowRoot.getElementById("create").addEventListener("click", () => this.createBucket());
@@ -119,6 +133,7 @@ class Element extends HTMLElement {
     this.shadowRoot.getElementById("lock").addEventListener("click", () => this.lock());
     this.shadowRoot.getElementById("enroll").addEventListener("click", () => this.enrollVerifier());
     this.shadowRoot.getElementById("add").addEventListener("click", () => this.editEntry());
+    this.shadowRoot.getElementById("multi-select").addEventListener("click", () => this.toggleSelectionMode());
     this.shadowRoot.getElementById("export").addEventListener("click", () => this.exportDecrypted());
     this.shadowRoot.getElementById("export-encrypted").addEventListener("click", () => this.exportEncrypted());
     this.shadowRoot.getElementById("import-encrypted").addEventListener("click", () => this.shadowRoot.getElementById("import-file").click());
@@ -129,8 +144,14 @@ class Element extends HTMLElement {
     });
     this.shadowRoot.getElementById("search").addEventListener("input", () => this.renderRows());
     this.shadowRoot.getElementById("tag").addEventListener("change", () => this.renderRows());
+    this.shadowRoot.getElementById("select-all-passwords").addEventListener("change", event => this.selectionChanged(event));
     this.shadowRoot.getElementById("buckets").addEventListener("click", event => this.bucketClicked(event));
     this.shadowRoot.getElementById("passwords").addEventListener("click", event => this.passwordClicked(event));
+    this.shadowRoot.getElementById("passwords").addEventListener("change", event => this.selectionChanged(event));
+    this.shadowRoot.getElementById("bulk-actions").addEventListener("click", event => {
+      const action = event.target.closest("[data-bulk-action]")?.dataset.bulkAction;
+      if (action) void this.applyBulkAction(action);
+    });
     this.updateMode();
   }
 
@@ -143,6 +164,17 @@ class Element extends HTMLElement {
     this.shadowRoot.getElementById("unlock").classList.toggle("hidden", !inBucket || !!this.key);
     this.shadowRoot.getElementById("lock").classList.toggle("hidden", !inBucket || !this.key);
     this.shadowRoot.getElementById("add").classList.toggle("hidden", !inBucket || !this.key || !this.canEdit);
+    const canMultiSelect = inBucket && !!this.key && this.canEdit;
+    if (!canMultiSelect) {
+      this.selectionMode = false;
+      this.selectedIds.clear();
+    }
+    const multiSelect = this.shadowRoot.getElementById("multi-select");
+    multiSelect.classList.toggle("hidden", !canMultiSelect);
+    multiSelect.textContent = this.selectionMode ? "Done selecting" : "Multi select";
+    this.shadowRoot.getElementById("selection-heading").classList.toggle("hidden", !this.selectionMode);
+    this.shadowRoot.getElementById("bulk-actions").classList.toggle("hidden", !this.selectionMode);
+    this.updateSelectionUI();
     this.shadowRoot.getElementById("export").classList.toggle("hidden", !inBucket || !this.key);
     this.shadowRoot.getElementById("export-encrypted").classList.toggle("hidden", !inBucket || !this.canEdit);
     this.shadowRoot.getElementById("import-encrypted").classList.toggle("hidden", inBucket || !this.canEdit);
@@ -322,6 +354,9 @@ class Element extends HTMLElement {
   lock() {
     this.key = null;
     this.rows = [];
+    this.selectionMode = false;
+    this.selectedIds.clear();
+    this.visibleRowIds = [];
     this.events = (this.events || []).map(({ id, timestamp, content }) => ({ id, timestamp, content }));
     this.shadowRoot.getElementById("passwords").replaceChildren();
     this.shadowRoot.getElementById("legacy-notice").classList.add("hidden");
@@ -368,6 +403,7 @@ class Element extends HTMLElement {
     const decoded = decryptEventLedger(response, this.key);
     this.events.push(...decoded);
     this.rows = replayPasswordRows(this.events);
+    if (event.type === "del") this.selectedIds.delete(String(event.id));
     this.renderRows();
   }
 
@@ -434,11 +470,97 @@ class Element extends HTMLElement {
     }
   }
 
+  toggleSelectionMode() {
+    if (!this.key || !this.canEdit || this.bulkBusy) return;
+    this.selectionMode = !this.selectionMode;
+    if (!this.selectionMode) this.selectedIds.clear();
+    this.updateMode();
+    this.renderRows();
+  }
+
+  selectionChanged(event) {
+    if (!this.selectionMode) return;
+    if (event.target.id === "select-all-passwords") {
+      for (const id of this.visibleRowIds) {
+        if (event.target.checked) this.selectedIds.add(id);
+        else this.selectedIds.delete(id);
+      }
+    } else if (event.target.matches("[data-select-password]")) {
+      const id = event.target.closest("tr[data-id]")?.dataset.id;
+      if (id) {
+        if (event.target.checked) this.selectedIds.add(id);
+        else this.selectedIds.delete(id);
+      }
+    } else return;
+    this.updateSelectionUI();
+  }
+
+  updateSelectionUI() {
+    const selectAll = this.shadowRoot.getElementById("select-all-passwords");
+    const visibleCount = this.visibleRowIds.length;
+    const selectedVisible = this.visibleRowIds.filter(id => this.selectedIds.has(id)).length;
+    selectAll.checked = visibleCount > 0 && selectedVisible === visibleCount;
+    selectAll.indeterminate = selectedVisible > 0 && selectedVisible < visibleCount;
+    selectAll.disabled = this.bulkBusy;
+    for (const checkbox of this.shadowRoot.querySelectorAll("[data-select-password]")) checkbox.disabled = this.bulkBusy;
+    const selectedCount = this.selectedIds.size;
+    this.shadowRoot.getElementById("selection-count").textContent = `${selectedCount} selected`;
+    for (const button of this.shadowRoot.querySelectorAll("[data-bulk-action]")) {
+      button.disabled = selectedCount === 0 || this.bulkBusy;
+    }
+  }
+
+  async applyBulkAction(action) {
+    if (!this.key || !this.canEdit || this.bulkBusy || this.selectedIds.size === 0) return;
+    const selectedRows = this.rows.filter(row => this.selectedIds.has(String(row.id)));
+    if (!selectedRows.length) return;
+
+    let events;
+    if (action === "delete") {
+      const confirmed = await confirmDialog(`Delete ${selectedRows.length} selected password ${selectedRows.length === 1 ? "entry" : "entries"}?`);
+      if (!confirmed) return;
+      events = selectedRows.map(row => ({ type: "del", id: row.id }));
+    } else if (action === "add-tag" || action === "remove-tag") {
+      const adding = action === "add-tag";
+      const tag = await promptDialog(
+        adding ? "Enter the tag to add" : "Enter the tag to remove",
+        "",
+        { title: adding ? "Tag selected passwords" : "Untag selected passwords", validate: value => value.trim() ? true : "Enter a tag." },
+      );
+      if (tag === null) return;
+      events = buildTagEditEvents(selectedRows, this.selectedIds, tag, adding ? "add" : "remove");
+      if (!events.length) {
+        this.showStatus("No selected passwords needed that tag change.");
+        return;
+      }
+    } else return;
+
+    this.bulkBusy = true;
+    this.updateSelectionUI();
+    let completed = 0;
+    try {
+      for (const event of events) {
+        await this.saveEvent(event);
+        completed += 1;
+      }
+      this.showStatus(action === "delete"
+        ? `Deleted ${completed} password ${completed === 1 ? "entry" : "entries"}.`
+        : `${action === "add-tag" ? "Tagged" : "Removed the tag from"} ${completed} password ${completed === 1 ? "entry" : "entries"}.`);
+    } catch {
+      this.showStatus(`Updated ${completed} of ${events.length} selected entries. The remaining selection is available to retry.`);
+    } finally {
+      this.bulkBusy = false;
+      this.updateSelectionUI();
+    }
+  }
+
   renderRows() {
     const search = this.shadowRoot.getElementById("search").value.trim().toLowerCase();
     const selectedTag = this.shadowRoot.getElementById("tag").value;
     const body = this.shadowRoot.getElementById("passwords");
     body.replaceChildren();
+    const currentIds = new Set(this.rows.map(row => String(row.id)));
+    for (const id of this.selectedIds) if (!currentIds.has(id)) this.selectedIds.delete(id);
     const tags = [...new Set(this.rows.flatMap(row => row.tags || []))].sort((a,b) => a.localeCompare(b));
     const select = this.shadowRoot.getElementById("tag");
     const old = select.value;
@@ -450,8 +572,14 @@ class Element extends HTMLElement {
       const text = `${row.title} ${row.username} ${row.password} ${(row.tags || []).join(" ")}`.toLowerCase();
       return terms.every(term => text.includes(term));
     }).sort((a,b) => String(a.title).localeCompare(String(b.title)));
+    this.visibleRowIds = visible.map(row => String(row.id));
     for (const item of visible) {
       const tr = document.createElement("tr"); tr.dataset.id = item.id;
+      if (this.selectionMode) {
+        const selection = document.createElement("td");
+        const checkbox = document.createElement("input"); checkbox.type = "checkbox"; checkbox.className = "row-select"; checkbox.dataset.selectPassword = ""; checkbox.setAttribute("aria-label", `Select ${item.title || "password"}`); checkbox.checked = this.selectedIds.has(String(item.id));
+        selection.append(checkbox); tr.append(selection);
+      }
       const title = document.createElement("td");
       const edit = document.createElement("button"); edit.type = "button"; edit.dataset.edit = ""; edit.className = "password-title"; edit.textContent = item.title || "N/A"; title.append(edit);
       const user = document.createElement("td"); user.textContent = item.username || "";
@@ -462,6 +590,7 @@ class Element extends HTMLElement {
       if (this.canEdit) { const remove = document.createElement("button"); remove.type = "button"; remove.dataset.delete = ""; remove.textContent = "Delete"; actions.append(remove); }
       tr.append(title, user, tagCell, actions); body.append(tr);
     }
+    this.updateSelectionUI();
     this.showStatus(this.rows.length ? visible.length ? "" : "No passwords match the current search." : "No passwords are currently stored.");
   }
 
