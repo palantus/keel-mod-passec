@@ -10,6 +10,7 @@ import { state, goto, setPageTitle, stylesheets } from "../../system/core.mjs";
 import { confirmDialog, promptDialog, showDialog } from "../../components/dialog.mjs";
 import { createKeyVerifier } from "../../libs/passec/key-verifier.mjs";
 import { enrollLegacyBucketKeyVerifier } from "../../libs/passec/key-enrollment.mjs";
+import { readCachedBucketKey, writeCachedBucketKey } from "../../libs/passec/key-cache.mjs";
 import { decryptEventLedger, encryptEvent, replayPasswordRows, unlockEventLedger } from "../../libs/passec/event-ledger.mjs";
 import {
   importEncryptedBackupAndRefresh,
@@ -31,6 +32,10 @@ template.innerHTML = `
     #password-controls{display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin:10px 0}
     #tag{min-width:180px;min-height:34px;padding:4px 8px;border:1px solid var(--border-subtle);border-radius:var(--radius-sm);color:var(--text-primary);background:var(--surface,#15191c)}
     #search{width:min(340px,100%);margin:0}
+    #unlock-key-label{white-space:nowrap}
+    #unlock-cache-option{display:flex;align-items:center;gap:8px;margin-top:12px}
+    #unlock-cache-option label{display:inline;margin:0}
+    #unlock-cache-option input{flex:0 0 auto;width:18px;height:18px;min-height:0;margin:0;padding:0}
     .notice{padding:10px 12px;border:1px solid var(--border-subtle);border-radius:var(--radius-sm);color:var(--text-secondary)}
     .actions{white-space:nowrap}
     .tag{margin:2px;padding:2px 7px;border-radius:20px}
@@ -77,7 +82,11 @@ template.innerHTML = `
     <p>A salted verifier is stored for wrong-key checks. The password itself is never sent to the server.</p>
   </dialog-component>
   <dialog-component title="Unlock password bucket" id="unlock-dialog">
-    <label for="unlock-key">Decryption password</label><input id="unlock-key" type="password" autocomplete="current-password">
+    <label id="unlock-key-label" for="unlock-key">Decryption password</label><input id="unlock-key" type="password" autocomplete="current-password">
+    <div id="unlock-cache-option">
+      <input id="unlock-cache-key" type="checkbox">
+      <label for="unlock-cache-key" title="Store this decryption password in this browser's localStorage for automatic unlocking. It is not encrypted at rest.">Cache key</label>
+    </div>
   </dialog-component>
   <dialog-component title="Password entry" id="entry-dialog">
     <label for="entry-title">Title</label><input id="entry-title">
@@ -96,6 +105,7 @@ class Element extends HTMLElement {
     this.routeBucketId = /^\/passwords\/([^/]+)$/.exec(state().path || "")?.[1] || null;
     try { this.routeBucketId = this.routeBucketId && decodeURIComponent(this.routeBucketId); } catch {}
     this.key = null;
+    this.cacheLookupDone = false;
     this.events = null;
     this.rows = [];
     this.bucket = null;
@@ -160,7 +170,6 @@ class Element extends HTMLElement {
   async refresh() {
     try {
       this.buckets = await api.get("passec/buckets") || [];
-      for (const bucket of this.buckets) localStorage.removeItem(`passec-bucket-${bucket.id}-key`);
       if (!this.routeBucketId) {
         this.renderBuckets();
         const status = this.shadowRoot.getElementById("bucket-status");
@@ -175,6 +184,18 @@ class Element extends HTMLElement {
       setPageTitle(this.bucket.title || "Password bucket");
       this.events = Array.isArray(this.bucket.items) ? this.bucket.items : [];
       if (this.key) await this.unlockWithKey(this.key);
+      else if (!this.cacheLookupDone) {
+        this.cacheLookupDone = true;
+        const cachedKey = readCachedBucketKey(localStorage, this.bucket.id);
+        if (cachedKey) {
+          try {
+            await this.unlockWithKey(cachedKey);
+          } catch {
+            writeCachedBucketKey(localStorage, this.bucket.id, null);
+            this.showStatus("The cached key did not unlock this bucket. Enter it again.");
+          }
+        }
+      }
       return true;
     } catch (error) {
       const message = error?.message || "Unable to load password data.";
@@ -229,6 +250,7 @@ class Element extends HTMLElement {
     if (event.target.closest("[data-delete]")) {
       if (await confirmDialog("Delete this password bucket and all its encrypted events?")) {
         await api.del(`passec/buckets/${encodeURIComponent(id)}`);
+        writeCachedBucketKey(localStorage, id, null);
         await this.refresh();
       }
       return;
@@ -260,12 +282,19 @@ class Element extends HTMLElement {
     if (!this.bucket) return;
     const dialog = this.shadowRoot.getElementById("unlock-dialog");
     const input = this.shadowRoot.getElementById("unlock-key");
+    const cacheKey = this.shadowRoot.getElementById("unlock-cache-key");
     showDialog(dialog, {
-      show: () => { input.value = ""; input.focus(); },
-      values: () => ({ key: input.value }),
+      show: () => {
+        const cachedKey = readCachedBucketKey(localStorage, this.bucket.id);
+        input.value = cachedKey || "";
+        cacheKey.checked = !!cachedKey;
+        input.focus();
+      },
+      values: () => ({ key: input.value, cacheKey: cacheKey.checked }),
       validate: value => value.key ? true : "Enter the bucket decryption password.",
       ok: async value => {
         await this.unlockWithKey(value.key);
+        writeCachedBucketKey(localStorage, this.bucket.id, value.cacheKey ? value.key : null);
         input.value = "";
       },
       close: () => { input.value = ""; },
@@ -274,6 +303,7 @@ class Element extends HTMLElement {
 
   async unlockWithKey(key) {
     const { events: decoded, legacy } = await unlockEventLedger(this.events, key, this.bucket.keyVerifier);
+    this.cacheLookupDone = true;
     this.key = key;
     this.events = decoded;
     this.rows = replayPasswordRows(decoded);
