@@ -91,7 +91,7 @@ template.innerHTML = `
   <dialog-component title="Password entry" id="entry-dialog">
     <label for="entry-title">Title</label><input id="entry-title">
     <label for="entry-username">Username</label><input id="entry-username" autocomplete="off">
-    <label for="entry-password">Password</label><input id="entry-password" type="password" autocomplete="new-password">
+    <label for="entry-password">Password</label><input id="entry-password" autocomplete="new-password">
     <label for="entry-tags">Tags (comma separated)</label><input id="entry-tags">
     <div id="history" class="hidden"><p>Password history</p><table><tbody id="history-rows"></tbody></table></div>
   </dialog-component>

@@ -14,6 +14,7 @@ test("PassSec lists keep the action bar, password filters, and shared tables", (
   assert.match(source, /<data-table><table[^>]*id="passwords-table"/);
   assert.match(source, /Filter by tag/);
   assert.match(source, /Search passwords/);
+  assert.match(source, /<label for="entry-password">Password<\/label><input id="entry-password" autocomplete="new-password">/);
   assert.match(source, /id="unlock-cache-key" type="checkbox"/);
   assert.match(source, /readCachedBucketKey\(localStorage, this\.bucket\.id\)/);
   assert.match(source, /#unlock-key-label\{white-space:nowrap\}/);
