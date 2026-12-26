@@ -1,0 +1,17 @@
+import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
+import test from "node:test";
+import { fileURLToPath } from "node:url";
+
+const pagePath = fileURLToPath(new URL("../www/pages/passec/buckets.mjs", import.meta.url));
+const source = await readFile(pagePath, "utf8");
+
+test("PassSec lists keep the action bar, password filters, and shared tables", () => {
+  assert.match(source, /<action-bar>/);
+  assert.match(source, /<action-bar-item id="back"/);
+  assert.match(source, /<action-bar-menu label="Options"/);
+  assert.match(source, /<data-table><table[^>]*id="buckets-table"/);
+  assert.match(source, /<data-table><table[^>]*id="passwords-table"/);
+  assert.match(source, /Filter by tag/);
+  assert.match(source, /Search passwords/);
+});

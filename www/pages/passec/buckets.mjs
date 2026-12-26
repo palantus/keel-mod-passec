@@ -2,6 +2,10 @@ const elementName = "passec-buckets-page";
 
 import api from "../../system/api.mjs";
 import { userPermissions } from "../../system/user.mjs";
+import "../../components/action-bar.mjs";
+import "../../components/action-bar-item.mjs";
+import "../../components/action-bar-menu.mjs";
+import "../../components/data-table.mjs";
 import { state, goto, setPageTitle, stylesheets } from "../../system/core.mjs";
 import { confirmDialog, promptDialog, showDialog } from "../../components/dialog.mjs";
 import { createKeyVerifier } from "../../libs/passec/key-verifier.mjs";
@@ -18,16 +22,15 @@ template.innerHTML = `
   <style>
     :host{display:block;color:var(--text-primary)}
     .hidden{display:none!important}
-    main{padding:14px}
-    .toolbar{display:flex;flex-wrap:wrap;gap:8px;margin:0 0 14px}
-    button{min-height:34px;padding:6px 11px;border:1px solid var(--border-subtle);border-radius:var(--radius-sm);color:var(--text-primary);background:rgba(255,255,255,.04);font:inherit;cursor:pointer}
-    button:hover{background:rgba(255,255,255,.09)}
+    main{margin:0 10px 10px}
+    data-table>table{width:100%}
+    button{min-height:30px;padding:4px 9px;border:1px solid var(--border-subtle);border-radius:var(--radius-sm);color:var(--text-secondary);background:rgba(255,255,255,.035);font:inherit;cursor:pointer}
+    button:hover{color:var(--text-primary);background:rgba(255,255,255,.075)}
     button:focus-visible,input:focus-visible,select:focus-visible{outline:2px solid var(--focus-ring);outline-offset:2px}
-    table{width:100%;border-collapse:collapse}
-    th,td{padding:9px;text-align:left;vertical-align:middle;border-bottom:1px solid var(--border-subtle)}
     .bucket-open,.password-title{padding:0;border:0;color:var(--link);background:none;text-align:left}
-    .controls{display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin:10px 0}
-    #search{width:min(360px,100%)}
+    #password-controls{display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin:10px 0}
+    #tag{min-width:180px;min-height:34px;padding:4px 8px;border:1px solid var(--border-subtle);border-radius:var(--radius-sm);color:var(--text-primary);background:var(--surface,#15191c)}
+    #search{width:min(340px,100%);margin:0}
     .notice{padding:10px 12px;border:1px solid var(--border-subtle);border-radius:var(--radius-sm);color:var(--text-secondary)}
     .actions{white-space:nowrap}
     .tag{margin:2px;padding:2px 7px;border-radius:20px}
@@ -36,31 +39,35 @@ template.innerHTML = `
     #history{max-height:180px;overflow:auto;margin-top:12px}
     #history table{font-size:.9em}
   </style>
+  <action-bar>
+    <action-bar-item id="back" class="hidden">Back to buckets</action-bar-item>
+    <action-bar-item id="create">New bucket</action-bar-item>
+    <action-bar-item id="unlock" class="hidden">Unlock</action-bar-item>
+    <action-bar-item id="lock" class="hidden">Lock</action-bar-item>
+    <action-bar-item id="add" class="hidden">Add password</action-bar-item>
+    <action-bar-item id="options-menu" class="hidden">
+      <action-bar-menu label="Options">
+        <button id="enroll" class="hidden" type="button">Set key check</button>
+        <button id="export" class="hidden" type="button">Export JSON</button>
+        <button id="export-encrypted" class="hidden" type="button">Export encrypted backup</button>
+        <button id="import-encrypted" class="hidden" type="button">Import encrypted backup</button>
+      </action-bar-menu>
+    </action-bar-item>
+  </action-bar>
+  <input id="import-file" class="hidden" type="file" accept=".json,application/json" aria-label="Select encrypted PassSec backup">
   <main>
-    <div class="toolbar">
-      <button id="back" class="hidden" type="button">Back to buckets</button>
-      <button id="create" type="button">New bucket</button>
-      <button id="unlock" class="hidden" type="button">Unlock</button>
-      <button id="lock" class="hidden" type="button">Lock</button>
-      <button id="enroll" class="hidden" type="button">Set key check</button>
-      <button id="add" class="hidden" type="button">Add password</button>
-      <button id="export" class="hidden" type="button">Export JSON</button>
-      <button id="export-encrypted" class="hidden" type="button">Export encrypted backup</button>
-      <button id="import-encrypted" class="hidden" type="button">Import encrypted backup</button>
-      <input id="import-file" class="hidden" type="file" accept=".json,application/json" aria-label="Select encrypted PassSec backup">
-    </div>
     <section id="bucket-view">
-      <table><thead><tr><th>Bucket</th><th>Actions</th></tr></thead><tbody id="buckets"></tbody></table>
+      <data-table><table id="buckets-table"><thead><tr><th>Bucket</th><th>Actions</th></tr></thead><tbody id="buckets"></tbody></table></data-table>
       <p id="bucket-status" class="notice" role="status" hidden></p>
     </section>
     <section id="password-view" class="hidden">
+      <div id="password-controls">
+        <label for="tag">Filter by tag</label><select id="tag"><option value="">All tags</option></select>
+        <label for="search">Search</label><input id="search" autocomplete="off" type="search" placeholder="Search passwords">
+      </div>
       <div id="status" class="notice" role="status">Unlock this bucket to view its contents.</div>
       <div id="legacy-notice" class="notice hidden"></div>
-      <div class="controls">
-        <label for="search">Search</label><input id="search" type="search" autocomplete="off" placeholder="Title, username, password, or tag">
-        <label for="tag">Tag</label><select id="tag"><option value="">All tags</option></select>
-      </div>
-      <table><thead><tr><th>Title</th><th>Username</th><th>Tags</th><th>Actions</th></tr></thead><tbody id="passwords"></tbody></table>
+      <data-table><table id="passwords-table"><thead><tr><th>Title</th><th>Username</th><th>Tags</th><th>Actions</th></tr></thead><tbody id="passwords"></tbody></table></data-table>
     </section>
   </main>
   <dialog-component title="Create password bucket" id="create-dialog">
@@ -84,7 +91,7 @@ template.innerHTML = `
 class Element extends HTMLElement {
   constructor() {
     super();
-    this.attachShadow({ mode: "open" }).adoptedStyleSheets = [stylesheets.global];
+    this.attachShadow({ mode: "open" }).adoptedStyleSheets = [stylesheets.global, stylesheets.searchresults];
     this.shadowRoot.append(template.content.cloneNode(true));
     this.routeBucketId = /^\/passwords\/([^/]+)$/.exec(state().path || "")?.[1] || null;
     try { this.routeBucketId = this.routeBucketId && decodeURIComponent(this.routeBucketId); } catch {}
@@ -128,6 +135,8 @@ class Element extends HTMLElement {
     this.shadowRoot.getElementById("export").classList.toggle("hidden", !inBucket || !this.key);
     this.shadowRoot.getElementById("export-encrypted").classList.toggle("hidden", !inBucket || !this.canEdit);
     this.shadowRoot.getElementById("import-encrypted").classList.toggle("hidden", inBucket || !this.canEdit);
+    const showOptions = inBucket ? !!(this.key || this.canEdit) : this.canEdit;
+    this.shadowRoot.getElementById("options-menu").classList.toggle("hidden", !showOptions);
   }
 
   async connectedCallback() {
