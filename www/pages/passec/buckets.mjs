@@ -33,6 +33,7 @@ template.innerHTML = `
     #tag{min-width:180px;min-height:34px;padding:4px 8px;border:1px solid var(--border-subtle);border-radius:var(--radius-sm);color:var(--text-primary);background:var(--surface,#15191c)}
     #search{width:min(340px,100%);margin:0}
     #unlock-key-label{white-space:nowrap}
+    #entry-tags-label{white-space:nowrap}
     #unlock-cache-option{display:flex;align-items:center;gap:8px;margin-top:12px}
     #unlock-cache-option label{display:inline;margin:0}
     #unlock-cache-option input{flex:0 0 auto;width:18px;height:18px;min-height:0;margin:0;padding:0}
@@ -92,7 +93,7 @@ template.innerHTML = `
     <label for="entry-title">Title</label><input id="entry-title">
     <label for="entry-username">Username</label><input id="entry-username" autocomplete="off">
     <label for="entry-password">Password</label><input id="entry-password" autocomplete="new-password">
-    <label for="entry-tags">Tags (comma separated)</label><input id="entry-tags">
+    <label id="entry-tags-label" for="entry-tags">Tags (comma separated)</label><input id="entry-tags">
     <div id="history" class="hidden"><p>Password history</p><table><tbody id="history-rows"></tbody></table></div>
   </dialog-component>
 `;
