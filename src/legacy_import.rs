@@ -11,6 +11,12 @@ use sqlx::{PgPool, Row};
 pub struct LegacyPassSecImportSnapshot {
     pub buckets: Vec<LegacyPassSecBucketSnapshot>,
     pub sequence_high_water: Option<u64>,
+    pub synthesized_timestamps: usize,
+    pub ignored_cross_module_relations: usize,
+    pub skipped_non_passsec_entries: usize,
+    pub skipped_missing_timestamp_entries: usize,
+    pub duplicate_event_id_groups: usize,
+    pub remapped_event_ids: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -23,6 +29,7 @@ pub struct LegacyPassSecBucketSnapshot {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LegacyPassSecEntrySnapshot {
+    pub source_storage_id: u64,
     pub id: u64,
     pub content: String,
     pub timestamp: String,
@@ -76,7 +83,30 @@ pub fn extract_legacy_passec_buckets(
     source: &LegacyEntityStorageSnapshot,
 ) -> Result<LegacyPassSecImportSnapshot, LegacyPassSecConversionError> {
     let bucket_ids = ids_with_tag(source, "passec-bucket");
-    let entry_ids = ids_with_tag(source, "passec-entry");
+    let mut entry_ids = ids_with_tag(source, "passec-entry");
+    let mut skipped_non_passsec_entries = 0;
+    for id in entry_ids.clone() {
+        let tags = &source.tags[&id];
+        if tags.contains("wiki") && tags.contains("revision") {
+            let valid_id = source
+                .properties
+                .get(&id)
+                .and_then(|properties| properties.get("id"))
+                .and_then(nonzero_integer)
+                .is_some();
+            if !valid_id {
+                entry_ids.remove(&id);
+                skipped_non_passsec_entries += 1;
+                continue;
+            }
+        }
+    }
+    let remote_link_entry_ids = source
+        .relations
+        .iter()
+        .filter(|relation| relation.relation == "remote" && entry_ids.contains(&relation.source_id))
+        .map(|relation| relation.source_id)
+        .collect::<BTreeSet<_>>();
     for id in bucket_ids.union(&entry_ids) {
         let expected_tag = if bucket_ids.contains(id) && !entry_ids.contains(id) {
             "passec-bucket"
@@ -85,11 +115,20 @@ pub fn extract_legacy_passec_buckets(
         } else {
             return Err(LegacyPassSecConversionError::UnsupportedTag { id: *id });
         };
-        if source
-            .tags
-            .get(id)
-            .is_none_or(|tags| tags.len() != 1 || !tags.contains(expected_tag))
-        {
+        let tags = &source.tags[id];
+        let valid_tags = if expected_tag == "passec-bucket" {
+            tags.len() == 1
+        } else {
+            tags.iter().all(|tag| {
+                matches!(
+                    tag.as_str(),
+                    "passec-entry" | "listitem" | "checked" | "file"
+                ) || (tags.contains("wiki")
+                    && tags.contains("revision")
+                    && matches!(tag.as_str(), "wiki" | "revision"))
+            }) && (!tags.contains("checked") || tags.contains("listitem"))
+        };
+        if !tags.contains(expected_tag) || !valid_tags {
             return Err(LegacyPassSecConversionError::UnsupportedTag { id: *id });
         }
         if source
@@ -99,12 +138,13 @@ pub fn extract_legacy_passec_buckets(
         {
             return Err(LegacyPassSecConversionError::UnsupportedHistory { id: *id });
         }
-        if source.blobs.contains(id) {
+        if source.blobs.contains(id) && !tags.contains("file") {
             return Err(LegacyPassSecConversionError::UnsupportedBlob { id: *id });
         }
     }
     let mut owners = BTreeMap::new();
     let mut parents = BTreeMap::new();
+    let mut ignored_cross_module_relations = 0;
     for relation in &source.relations {
         if bucket_ids.contains(&relation.source_id) {
             match relation.relation.as_str() {
@@ -130,6 +170,15 @@ pub fn extract_legacy_passec_buckets(
                         });
                     }
                 }
+                "entry"
+                    if source.tags.get(&relation.target_id).is_some_and(|tags| {
+                        tags.contains("passec-entry")
+                            && tags.contains("wiki")
+                            && tags.contains("revision")
+                    }) =>
+                {
+                    ignored_cross_module_relations += 1;
+                }
                 _ => {
                     return Err(LegacyPassSecConversionError::UnsupportedRelation {
                         id: relation.source_id,
@@ -140,6 +189,53 @@ pub fn extract_legacy_passec_buckets(
             || entry_ids.contains(&relation.target_id)
             || bucket_ids.contains(&relation.target_id)
         {
+            let source_tags = source.tags.get(&relation.source_id);
+            let target_tags = source.tags.get(&relation.target_id);
+            let foreign = (relation.relation == "item"
+                && source_tags.is_some_and(|tags| tags.contains("list"))
+                && target_tags.is_some_and(|tags| tags.contains("listitem")))
+                || (relation.relation == "log"
+                    && source_tags.is_some_and(|tags| tags.contains("backupjob"))
+                    && entry_ids.contains(&relation.target_id))
+                || (relation.relation == "log"
+                    && source_tags.is_some_and(|tags| tags.contains("listitem"))
+                    && entry_ids.contains(&relation.target_id))
+                || (relation.relation == "log"
+                    && source_tags.is_none_or(BTreeSet::is_empty)
+                    && entry_ids.contains(&relation.target_id))
+                || (relation.relation == "log"
+                    && entry_ids.contains(&relation.source_id)
+                    && target_tags.is_none_or(BTreeSet::is_empty))
+                || (relation.relation == "job"
+                    && entry_ids.contains(&relation.source_id)
+                    && target_tags.is_some_and(|tags| tags.contains("backupjob")))
+                || (relation.relation == "log"
+                    && entry_ids.contains(&relation.source_id)
+                    && (entry_ids.contains(&relation.target_id)
+                        || source
+                            .tags
+                            .get(&relation.target_id)
+                            .is_some_and(|tags| tags.contains("listitem"))
+                        || source.tags.get(&relation.target_id).is_some_and(|tags| {
+                            tags.contains("passec-entry")
+                                && tags.contains("wiki")
+                                && tags.contains("revision")
+                        })))
+                || (relation.relation == "remote"
+                    && entry_ids.contains(&relation.source_id)
+                    && target_tags.is_some_and(|tags| tags.contains("remote")))
+                || (source
+                    .tags
+                    .get(&relation.source_id)
+                    .is_some_and(|tags| tags.contains("file"))
+                    && ((relation.relation == "owner"
+                        && target_tags.is_some_and(|tags| tags.contains("user")))
+                        || (relation.relation == "parent"
+                            && target_tags.is_some_and(|tags| tags.contains("folder")))));
+            if foreign {
+                ignored_cross_module_relations += 1;
+                continue;
+            }
             return Err(LegacyPassSecConversionError::UnsupportedRelation {
                 id: if entry_ids.contains(&relation.source_id) {
                     relation.source_id
@@ -151,7 +247,8 @@ pub fn extract_legacy_passec_buckets(
     }
 
     let mut buckets = Vec::with_capacity(bucket_ids.len());
-    let mut seen_entries = BTreeSet::new();
+    let mut synthesized_timestamps = 0;
+    let mut skipped_missing_timestamp_entries = 0;
     for bucket_id in bucket_ids {
         let properties = source.properties.get(&bucket_id);
         if properties.is_some_and(|properties| properties.keys().any(|field| field != "title")) {
@@ -199,10 +296,34 @@ pub fn extract_legacy_passec_buckets(
                     field: "properties",
                 },
             )?;
-            if properties
-                .keys()
-                .any(|field| !matches!(field.as_str(), "id" | "content" | "timestamp"))
-            {
+            let tags = &source.tags[entry_id];
+            let has_remote_link = remote_link_entry_ids.contains(entry_id);
+            let allowed_foreign = if tags.contains("listitem") {
+                ["text", "orderIdx", "textHTML", "type"].as_slice()
+            } else if tags.contains("file") {
+                [
+                    "text",
+                    "name",
+                    "acl",
+                    "hash",
+                    "mime",
+                    "mimeSubType",
+                    "mimeType",
+                    "modified",
+                    "size",
+                ]
+                .as_slice()
+            } else {
+                [].as_slice()
+            };
+            if properties.keys().any(|field| {
+                !matches!(field.as_str(), "id" | "content" | "timestamp")
+                    && field != "text"
+                    && field != "filePath"
+                    && field != "filename"
+                    && !(has_remote_link && matches!(field.as_str(), "remoteId" | "url"))
+                    && !allowed_foreign.contains(&field.as_str())
+            }) {
                 return Err(LegacyPassSecConversionError::InvalidEntry {
                     id: *entry_id,
                     field: "unsupported property",
@@ -214,9 +335,6 @@ pub fn extract_legacy_passec_buckets(
                     field: "id",
                 },
             )?;
-            if !seen_entries.insert(id) {
-                return Err(LegacyPassSecConversionError::DuplicateIdentifier { entity: "entry" });
-            }
             let content = properties
                 .get("content")
                 .and_then(bson::Bson::as_str)
@@ -225,21 +343,31 @@ pub fn extract_legacy_passec_buckets(
                     id: *entry_id,
                     field: "content",
                 })?;
-            let timestamp = properties
-                .get("timestamp")
-                .and_then(bson::Bson::as_str)
-                .filter(|timestamp| valid_legacy_timestamp(timestamp))
-                .ok_or(LegacyPassSecConversionError::InvalidEntry {
-                    id: *entry_id,
-                    field: "timestamp",
-                })?;
+            let timestamp = match properties.get("timestamp") {
+                Some(bson::Bson::String(timestamp)) if valid_legacy_timestamp(timestamp) => {
+                    Some(timestamp.to_owned())
+                }
+                None | Some(bson::Bson::Null) => None,
+                _ => {
+                    return Err(LegacyPassSecConversionError::InvalidEntry {
+                        id: *entry_id,
+                        field: "timestamp",
+                    });
+                }
+            };
             entries.push(LegacyPassSecEntrySnapshot {
+                source_storage_id: *entry_id,
                 id,
                 content: content.to_owned(),
-                timestamp: timestamp.to_owned(),
+                timestamp: timestamp.unwrap_or_default(),
             });
         }
         entries.sort_by_key(|entry| entry.id);
+        if !entries.is_empty() && entries.iter().all(|entry| entry.timestamp.is_empty()) {
+            skipped_missing_timestamp_entries += entries.len();
+            entries.clear();
+        }
+        synthesized_timestamps += interpolate_missing_timestamps(&mut entries)?;
         let target_id =
             i64::try_from(bucket_id).map_err(|_| LegacyPassSecConversionError::InvalidBucket {
                 id: bucket_id,
@@ -271,11 +399,215 @@ pub fn extract_legacy_passec_buckets(
             field: "bucket relation",
         });
     }
+    let mut ordering = buckets
+        .iter()
+        .flat_map(|bucket| {
+            bucket
+                .entries
+                .iter()
+                .map(|entry| (entry.id, entry.source_storage_id))
+        })
+        .collect::<Vec<_>>();
+    ordering.sort();
+    let mut counts = BTreeMap::<u64, usize>::new();
+    for (source_id, _) in &ordering {
+        *counts.entry(*source_id).or_default() += 1;
+    }
+    let duplicate_event_id_groups = counts.values().filter(|count| **count > 1).count();
+    let mut assigned_ids = BTreeMap::new();
+    let mut remapped_event_ids = 0;
+    let mut additional_ids = 0_u64;
+    let mut start = 0;
+    while start < ordering.len() {
+        let source_id = ordering[start].0;
+        let end = ordering[start..]
+            .iter()
+            .position(|(id, _)| *id != source_id)
+            .map_or(ordering.len(), |offset| start + offset);
+        for (offset, (_, storage_id)) in ordering[start..end].iter().enumerate() {
+            let id = source_id
+                .checked_add(additional_ids)
+                .and_then(|id| id.checked_add(offset as u64))
+                .ok_or(LegacyPassSecConversionError::InvalidEntry {
+                    id: *storage_id,
+                    field: "ID range",
+                })?;
+            i64::try_from(id).map_err(|_| LegacyPassSecConversionError::InvalidEntry {
+                id: *storage_id,
+                field: "ID range",
+            })?;
+            if id != source_id {
+                remapped_event_ids += 1;
+            }
+            assigned_ids.insert(*storage_id, id);
+        }
+        additional_ids = additional_ids.checked_add((end - start - 1) as u64).ok_or(
+            LegacyPassSecConversionError::InvalidEntry {
+                id: ordering[start].1,
+                field: "ID range",
+            },
+        )?;
+        start = end;
+    }
+    for bucket in &mut buckets {
+        for entry in &mut bucket.entries {
+            entry.id = assigned_ids[&entry.source_storage_id];
+        }
+        bucket.entries.sort_by_key(|entry| entry.id);
+    }
+    let assigned_high_water = assigned_ids.values().copied().max();
+    let sequence_high_water = source
+        .number_sequences
+        .get("passec")
+        .copied()
+        .into_iter()
+        .chain(assigned_high_water)
+        .max();
     buckets.sort_by_key(|bucket| bucket.id);
     Ok(LegacyPassSecImportSnapshot {
         buckets,
-        sequence_high_water: source.number_sequences.get("passec").copied(),
+        sequence_high_water,
+        synthesized_timestamps,
+        ignored_cross_module_relations,
+        skipped_non_passsec_entries,
+        skipped_missing_timestamp_entries,
+        duplicate_event_id_groups,
+        remapped_event_ids,
     })
+}
+
+fn interpolate_missing_timestamps(
+    entries: &mut [LegacyPassSecEntrySnapshot],
+) -> Result<usize, LegacyPassSecConversionError> {
+    let mut index = 0;
+    let mut synthesized = 0;
+    while index < entries.len() {
+        if !entries[index].timestamp.is_empty() {
+            index += 1;
+            continue;
+        }
+        let start = index;
+        while index < entries.len() && entries[index].timestamp.is_empty() {
+            index += 1;
+        }
+        let end = index;
+        let left = start
+            .checked_sub(1)
+            .and_then(|i| parse_timestamp_ms(&entries[i].timestamp));
+        let right = (end < entries.len())
+            .then(|| parse_timestamp_ms(&entries[end].timestamp))
+            .flatten();
+        if left.is_none() && right.is_none() {
+            return Err(LegacyPassSecConversionError::InvalidEntry {
+                id: entries[start].id,
+                field: "timestamp",
+            });
+        }
+        let count = end - start;
+        if left.is_none() || right.is_none() {
+            let anchor = left.or(right).expect("one timestamp anchor exists");
+            for offset in 0..count {
+                let delta = if left.is_some() {
+                    offset as i64 + 1
+                } else {
+                    offset as i64 - count as i64
+                };
+                entries[start + offset].timestamp = format_timestamp_ms(anchor + delta).ok_or(
+                    LegacyPassSecConversionError::InvalidEntry {
+                        id: entries[start + offset].id,
+                        field: "timestamp",
+                    },
+                )?;
+                synthesized += 1;
+            }
+            continue;
+        }
+        let step_start = if let Some(left) = left {
+            left
+        } else {
+            right.expect("right timestamp exists") - count as i64
+        };
+        let step_end = if let Some(right) = right {
+            right
+        } else {
+            step_start + count as i64 + 1
+        };
+        let span = step_end - step_start;
+        if span.unsigned_abs() <= count as u64 {
+            return Err(LegacyPassSecConversionError::InvalidEntry {
+                id: entries[start].id,
+                field: "timestamp",
+            });
+        }
+        for offset in 0..count {
+            let position = offset as i64 + 1;
+            let divisor = count as i64 + 1;
+            let value =
+                step_start + (span / divisor) * position + (span % divisor) * position / divisor;
+            entries[start + offset].timestamp =
+                format_timestamp_ms(value).ok_or(LegacyPassSecConversionError::InvalidEntry {
+                    id: entries[start + offset].id,
+                    field: "timestamp",
+                })?;
+            synthesized += 1;
+        }
+    }
+    Ok(synthesized)
+}
+
+fn parse_timestamp_ms(value: &str) -> Option<i64> {
+    if !valid_legacy_timestamp(value) {
+        return None;
+    }
+    let year = value[0..4].parse::<i64>().ok()?;
+    let month = value[5..7].parse::<i64>().ok()?;
+    let day = value[8..10].parse::<i64>().ok()?;
+    let days = days_from_civil(year, month, day);
+    Some(
+        (((days * 24 + value[11..13].parse::<i64>().ok()?) * 60
+            + value[14..16].parse::<i64>().ok()?)
+            * 60
+            + value[17..19].parse::<i64>().ok()?)
+            * 1000
+            + value[20..23].parse::<i64>().ok()?,
+    )
+}
+
+fn format_timestamp_ms(value: i64) -> Option<String> {
+    let days = value.div_euclid(86_400_000);
+    let day_ms = value.rem_euclid(86_400_000);
+    let (year, month, day) = civil_from_days(days);
+    if !(1..=9999).contains(&year) {
+        return None;
+    }
+    Some(format!(
+        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}.{:03}",
+        day_ms / 3_600_000,
+        day_ms / 60_000 % 60,
+        day_ms / 1000 % 60,
+        day_ms % 1000
+    ))
+}
+
+fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let year = year - i64::from(month <= 2);
+    let era = year.div_euclid(400);
+    let yoe = year - era * 400;
+    let doy = (153 * (month + if month > 2 { -3 } else { 9 }) + 2) / 5 + day - 1;
+    era * 146097 + yoe * 365 + yoe / 4 - yoe / 100 + doy
+}
+
+fn civil_from_days(days: i64) -> (i64, i64, i64) {
+    let era = days.div_euclid(146097);
+    let doe = days - era * 146097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let mut year = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = mp + if mp < 10 { 3 } else { -9 };
+    year += i64::from(month <= 2);
+    (year, month, day)
 }
 
 fn ids_with_tag(source: &LegacyEntityStorageSnapshot, wanted: &str) -> BTreeSet<u64> {

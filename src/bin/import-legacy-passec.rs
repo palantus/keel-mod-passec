@@ -56,9 +56,15 @@ async fn import_source(source: &str) -> Result<(), Box<dyn Error>> {
         println!("source_file={} records={}", file.file_name, file.records);
     }
     println!(
-        "legacy PassSec import: buckets={} entries={} buckets_imported={} buckets_unchanged={} entries_imported={} entries_unchanged={} bucket_sequence_preserved={} entry_sequence_preserved={}",
+        "legacy PassSec import: buckets={} entries={} synthesized_timestamps={} skipped_missing_timestamp_entries={} duplicate_event_id_groups={} remapped_event_ids={} ignored_cross_module_relations={} skipped_non_passsec_entries={} buckets_imported={} buckets_unchanged={} entries_imported={} entries_unchanged={} bucket_sequence_preserved={} entry_sequence_preserved={}",
         bucket_count,
         entry_count,
+        snapshots.synthesized_timestamps,
+        snapshots.skipped_missing_timestamp_entries,
+        snapshots.duplicate_event_id_groups,
+        snapshots.remapped_event_ids,
+        snapshots.ignored_cross_module_relations,
+        snapshots.skipped_non_passsec_entries,
         report.buckets_imported,
         report.buckets_unchanged,
         report.entries_imported,

@@ -68,6 +68,368 @@ fn extracts_owned_buckets_and_preserves_opaque_event_ids_and_timestamps() {
 }
 
 #[test]
+fn imports_listitem_passec_entries_and_interpolates_a_missing_timestamp() {
+    let mut snapshot = synthetic_snapshot();
+    snapshot
+        .properties
+        .get_mut(&30)
+        .unwrap()
+        .remove("timestamp");
+    for tag in ["listitem", "checked"] {
+        snapshot.apply(Operation::TagAdded {
+            id: 30,
+            tag: tag.to_owned(),
+        });
+    }
+    for (name, value) in [
+        ("orderIdx", Bson::Double(100.0)),
+        ("text", Bson::String("list display text".to_owned())),
+        (
+            "textHTML",
+            Bson::String("<span>list display</span>".to_owned()),
+        ),
+        ("type", Bson::String("item".to_owned())),
+    ] {
+        snapshot.apply(Operation::PropertySet {
+            id: 30,
+            name: name.to_owned(),
+            value,
+        });
+    }
+    for (entity_id, event_id, timestamp) in [
+        (31, 7, "2026-12-23T12:34:57.000"),
+        (32, 9, "2026-12-23T12:34:55.000"),
+    ] {
+        snapshot.apply(Operation::TagAdded {
+            id: entity_id,
+            tag: "passec-entry".to_owned(),
+        });
+        for (name, value) in [
+            ("id", Bson::Int32(event_id)),
+            ("content", Bson::String("opaque event".to_owned())),
+            ("timestamp", Bson::String(timestamp.to_owned())),
+        ] {
+            snapshot.apply(Operation::PropertySet {
+                id: entity_id,
+                name: name.to_owned(),
+                value,
+            });
+        }
+        snapshot.apply(Operation::RelationAdded {
+            source_id: 10,
+            target_id: entity_id,
+            relation: "entry".to_owned(),
+        });
+    }
+    snapshot.apply(Operation::TagAdded {
+        id: 40,
+        tag: "list".to_owned(),
+    });
+    snapshot.apply(Operation::TagAdded {
+        id: 50,
+        tag: "backupjob".to_owned(),
+    });
+    for (source_id, target_id, relation) in [(40, 30, "item"), (50, 30, "log"), (30, 50, "job")] {
+        snapshot.apply(Operation::RelationAdded {
+            source_id,
+            target_id,
+            relation: relation.to_owned(),
+        });
+    }
+
+    let extracted = extract_legacy_passec_buckets(&snapshot)
+        .expect("overlapping item should retain its PassSec event");
+    let entry = extracted.buckets[0]
+        .entries
+        .iter()
+        .find(|entry| entry.id == 8)
+        .expect("overlapping PassSec entry should be imported");
+
+    assert_eq!(entry.timestamp, "2026-12-23T12:34:56.000");
+    assert_eq!(extracted.synthesized_timestamps, 1);
+    assert_eq!(extracted.ignored_cross_module_relations, 3);
+}
+
+#[test]
+fn synthesizes_duplicate_event_timestamp_between_final_order_neighbors() {
+    let mut snapshot = synthetic_snapshot();
+    for (storage_id, event_id, timestamp) in
+        [(31, 8, None), (32, 9, Some("2026-12-23T12:34:57.789"))]
+    {
+        snapshot.apply(Operation::TagAdded {
+            id: storage_id,
+            tag: "passec-entry".to_owned(),
+        });
+        snapshot.apply(Operation::PropertySet {
+            id: storage_id,
+            name: "id".to_owned(),
+            value: Bson::Int32(event_id),
+        });
+        snapshot.apply(Operation::PropertySet {
+            id: storage_id,
+            name: "content".to_owned(),
+            value: Bson::String(format!("opaque event {storage_id}")),
+        });
+        if let Some(timestamp) = timestamp {
+            snapshot.apply(Operation::PropertySet {
+                id: storage_id,
+                name: "timestamp".to_owned(),
+                value: Bson::String(timestamp.to_owned()),
+            });
+        }
+        snapshot.apply(Operation::RelationAdded {
+            source_id: 10,
+            target_id: storage_id,
+            relation: "entry".to_owned(),
+        });
+    }
+
+    let extracted = extract_legacy_passec_buckets(&snapshot)
+        .expect("a missing timestamp inside a duplicate-ID run should be synthesized");
+    let entries = &extracted.buckets[0].entries;
+    assert_eq!(
+        entries.iter().map(|entry| entry.id).collect::<Vec<_>>(),
+        [8, 9, 10]
+    );
+    let synthesized = entries
+        .iter()
+        .find(|entry| entry.source_storage_id == 31)
+        .expect("the missing-timestamp event should be retained");
+    assert!(entries[0].timestamp < synthesized.timestamp);
+    assert!(synthesized.timestamp < entries[2].timestamp);
+    assert_eq!(extracted.synthesized_timestamps, 1);
+    assert_eq!(extracted.remapped_event_ids, 2);
+}
+
+#[test]
+fn remaps_duplicate_event_ids_in_stable_source_order() {
+    let mut snapshot = synthetic_snapshot();
+    snapshot.apply(Operation::TagAdded {
+        id: 31,
+        tag: "passec-entry".to_owned(),
+    });
+    for (name, value) in [
+        ("id", Bson::Double(8.0)),
+        ("content", Bson::String("second opaque event".to_owned())),
+        (
+            "timestamp",
+            Bson::String("2026-12-23T12:34:57.000".to_owned()),
+        ),
+    ] {
+        snapshot.apply(Operation::PropertySet {
+            id: 31,
+            name: name.to_owned(),
+            value,
+        });
+    }
+    snapshot.apply(Operation::RelationAdded {
+        source_id: 10,
+        target_id: 31,
+        relation: "entry".to_owned(),
+    });
+    for (storage_id, event_id) in [(32, 4), (33, 20)] {
+        snapshot.apply(Operation::TagAdded {
+            id: storage_id,
+            tag: "passec-entry".to_owned(),
+        });
+        for (name, value) in [
+            ("id", Bson::Double(event_id as f64)),
+            ("content", Bson::String(format!("opaque event {event_id}"))),
+            (
+                "timestamp",
+                Bson::String("2026-12-23T12:34:58.000".to_owned()),
+            ),
+        ] {
+            snapshot.apply(Operation::PropertySet {
+                id: storage_id,
+                name: name.to_owned(),
+                value,
+            });
+        }
+        snapshot.apply(Operation::RelationAdded {
+            source_id: 10,
+            target_id: storage_id,
+            relation: "entry".to_owned(),
+        });
+    }
+
+    let extracted = extract_legacy_passec_buckets(&snapshot)
+        .expect("colliding source events should each retain their opaque content");
+
+    let entries = &extracted.buckets[0].entries;
+    assert_eq!(
+        entries.iter().map(|entry| entry.id).collect::<Vec<_>>(),
+        [4, 8, 9, 21]
+    );
+    assert_eq!(
+        entries
+            .iter()
+            .map(|entry| entry.content.as_str())
+            .collect::<Vec<_>>(),
+        [
+            "opaque event 4",
+            "opaque-ciphertext",
+            "second opaque event",
+            "opaque event 20"
+        ]
+    );
+    assert_eq!(extracted.remapped_event_ids, 2);
+    assert_eq!(extracted.duplicate_event_id_groups, 1);
+    assert_eq!(extracted.sequence_high_water, Some(21));
+}
+
+#[test]
+fn imports_passec_entries_with_file_properties_and_relations() {
+    let mut snapshot = synthetic_snapshot();
+    snapshot.apply(Operation::TagAdded {
+        id: 30,
+        tag: "file".to_owned(),
+    });
+    snapshot.apply(Operation::TagAdded {
+        id: 40,
+        tag: "folder".to_owned(),
+    });
+    for (name, value) in [
+        ("name", Bson::String("attachment.bin".to_owned())),
+        ("mime", Bson::String("application".to_owned())),
+        (
+            "mimeType",
+            Bson::String("application/octet-stream".to_owned()),
+        ),
+        ("size", Bson::Int32(12)),
+    ] {
+        snapshot.apply(Operation::PropertySet {
+            id: 30,
+            name: name.to_owned(),
+            value,
+        });
+    }
+    for (target_id, relation) in [(20, "owner"), (40, "parent")] {
+        snapshot.apply(Operation::RelationAdded {
+            source_id: 30,
+            target_id,
+            relation: relation.to_owned(),
+        });
+    }
+    snapshot.apply(Operation::TagAdded {
+        id: 31,
+        tag: "passec-entry".to_owned(),
+    });
+    for (name, value) in [
+        ("id", Bson::Int32(9)),
+        ("content", Bson::String("opaque event".to_owned())),
+        (
+            "timestamp",
+            Bson::String("2026-12-23T12:34:57.000".to_owned()),
+        ),
+    ] {
+        snapshot.apply(Operation::PropertySet {
+            id: 31,
+            name: name.to_owned(),
+            value,
+        });
+    }
+    snapshot.apply(Operation::RelationAdded {
+        source_id: 10,
+        target_id: 31,
+        relation: "entry".to_owned(),
+    });
+    snapshot.apply(Operation::RelationAdded {
+        source_id: 30,
+        target_id: 31,
+        relation: "log".to_owned(),
+    });
+
+    let extracted = extract_legacy_passec_buckets(&snapshot)
+        .expect("file metadata should not block an independent PassSec entry");
+
+    assert_eq!(extracted.buckets[0].entries.len(), 2);
+    assert_eq!(extracted.buckets[0].entries[0].id, 8);
+    assert_eq!(extracted.ignored_cross_module_relations, 3);
+}
+
+#[test]
+fn ignores_remote_metadata_only_when_the_entry_has_a_remote_link() {
+    let mut snapshot = synthetic_snapshot();
+    for (name, value) in [
+        ("filePath", Bson::String("/legacy/path".to_owned())),
+        ("filename", Bson::String("legacy.bin".to_owned())),
+        ("remoteId", Bson::Int64(91)),
+        (
+            "url",
+            Bson::String("https://remote.invalid/resource".to_owned()),
+        ),
+    ] {
+        snapshot.apply(Operation::PropertySet {
+            id: 30,
+            name: name.to_owned(),
+            value,
+        });
+    }
+    snapshot.apply(Operation::TagAdded {
+        id: 40,
+        tag: "remote".to_owned(),
+    });
+
+    assert!(matches!(
+        extract_legacy_passec_buckets(&snapshot),
+        Err(LegacyPassSecConversionError::InvalidEntry {
+            field: "unsupported property",
+            ..
+        })
+    ));
+
+    snapshot.apply(Operation::RelationAdded {
+        source_id: 30,
+        target_id: 40,
+        relation: "remote".to_owned(),
+    });
+    let extracted = extract_legacy_passec_buckets(&snapshot)
+        .expect("linked remote-service metadata should not block the encrypted entry");
+    assert_eq!(extracted.buckets[0].entries.len(), 1);
+    assert_eq!(extracted.ignored_cross_module_relations, 1);
+}
+
+#[test]
+fn ignores_wiki_revision_overlaps_without_passsec_identifiers() {
+    let mut snapshot = synthetic_snapshot();
+    for tag in ["wiki", "revision"] {
+        snapshot.apply(Operation::TagAdded {
+            id: 40,
+            tag: tag.to_owned(),
+        });
+    }
+    snapshot.apply(Operation::TagAdded {
+        id: 40,
+        tag: "passec-entry".to_owned(),
+    });
+    for (name, value) in [
+        ("id", Bson::String("wiki-revision-id".to_owned())),
+        ("content", Bson::String("wiki revision body".to_owned())),
+        ("title", Bson::String("Revision title".to_owned())),
+    ] {
+        snapshot.apply(Operation::PropertySet {
+            id: 40,
+            name: name.to_owned(),
+            value,
+        });
+    }
+    snapshot.apply(Operation::RelationAdded {
+        source_id: 10,
+        target_id: 40,
+        relation: "entry".to_owned(),
+    });
+
+    let extracted = extract_legacy_passec_buckets(&snapshot)
+        .expect("a Wiki revision without PassSec fields is not a PassSec event");
+
+    assert_eq!(extracted.buckets[0].entries.len(), 1);
+    assert_eq!(extracted.buckets[0].entries[0].id, 8);
+    assert_eq!(extracted.skipped_non_passsec_entries, 1);
+    assert_eq!(extracted.ignored_cross_module_relations, 1);
+}
+
+#[test]
 fn rejects_fractional_event_ids_before_any_database_import() {
     let mut snapshot = synthetic_snapshot();
     snapshot.apply(Operation::PropertySet {
@@ -85,6 +447,22 @@ fn rejects_fractional_event_ids_before_any_database_import() {
             field: "id"
         }
     );
+}
+
+#[test]
+fn skips_missing_timestamp_without_a_bucket_neighbor_anchor() {
+    let mut snapshot = synthetic_snapshot();
+    snapshot
+        .properties
+        .get_mut(&30)
+        .unwrap()
+        .remove("timestamp");
+
+    let extracted = extract_legacy_passec_buckets(&snapshot)
+        .expect("a bucket with no timestamp anchor is accounted for without losing other buckets");
+
+    assert!(extracted.buckets[0].entries.is_empty());
+    assert_eq!(extracted.skipped_missing_timestamp_entries, 1);
 }
 
 #[test]
