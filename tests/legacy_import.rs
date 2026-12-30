@@ -49,6 +49,83 @@ fn synthetic_snapshot() -> LegacyEntityStorageSnapshot {
     snapshot
 }
 
+fn mixed_passec_wiki_revision_snapshot() -> LegacyEntityStorageSnapshot {
+    let mut snapshot = synthetic_snapshot();
+    snapshot.apply(Operation::TagAdded {
+        id: 42,
+        tag: "wiki".to_owned(),
+    });
+    snapshot.apply(Operation::PropertySet {
+        id: 42,
+        name: "id".to_owned(),
+        value: Bson::String("shared-doc".to_owned()),
+    });
+
+    for (storage_id, extra_tags, content) in [
+        (
+            41,
+            ["legacy", "user-revision"].as_slice(),
+            "opaque candidate first",
+        ),
+        (40, ["user-"].as_slice(), "opaque candidate second"),
+    ] {
+        for tag in ["passec-entry", "wiki", "revision"]
+            .into_iter()
+            .chain(extra_tags.iter().copied())
+        {
+            snapshot.apply(Operation::TagAdded {
+                id: storage_id,
+                tag: tag.to_owned(),
+            });
+        }
+        for (name, value) in [
+            ("acl", Bson::String("r:private;w:private".to_owned())),
+            ("body", Bson::String("wiki revision body".to_owned())),
+            ("content", Bson::String(content.to_owned())),
+            (
+                "created",
+                Bson::String("2024-01-03T00:00:00.000".to_owned()),
+            ),
+            ("id", Bson::String("shared-doc".to_owned())),
+            (
+                "modified",
+                Bson::String("2024-01-04T00:00:00.000".to_owned()),
+            ),
+            ("title", Bson::String("Revision title".to_owned())),
+        ] {
+            snapshot.apply(Operation::PropertySet {
+                id: storage_id,
+                name: name.to_owned(),
+                value,
+            });
+        }
+    }
+
+    for revision_id in [41, 40] {
+        snapshot.apply(Operation::RelationAdded {
+            source_id: 10,
+            target_id: revision_id,
+            relation: "entry".to_owned(),
+        });
+        snapshot.apply(Operation::RelationAdded {
+            source_id: 42,
+            target_id: revision_id,
+            relation: "revision".to_owned(),
+        });
+        snapshot.apply(Operation::RelationAdded {
+            source_id: revision_id,
+            target_id: 20,
+            relation: "owner".to_owned(),
+        });
+    }
+    snapshot.apply(Operation::RelationAdded {
+        source_id: 41,
+        target_id: 40,
+        relation: "revision".to_owned(),
+    });
+    snapshot
+}
+
 #[test]
 fn extracts_owned_buckets_and_preserves_opaque_event_ids_and_timestamps() {
     let snapshot = synthetic_snapshot();
@@ -427,6 +504,90 @@ fn ignores_wiki_revision_overlaps_without_passsec_identifiers() {
     assert_eq!(extracted.buckets[0].entries[0].id, 8);
     assert_eq!(extracted.skipped_non_passsec_entries, 1);
     assert_eq!(extracted.ignored_cross_module_relations, 1);
+}
+
+#[test]
+fn remaps_two_mixed_wiki_revisions_after_the_source_high_water_in_relation_order() {
+    let snapshot = mixed_passec_wiki_revision_snapshot();
+
+    let extracted = extract_legacy_passec_buckets(&snapshot)
+        .expect("valid mixed Wiki revisions should also be imported as PassSec entries");
+
+    let bucket = &extracted.buckets[0];
+    assert_eq!(bucket.entries.len(), 3);
+    let first = bucket
+        .entries
+        .iter()
+        .find(|entry| entry.source_storage_id == 41)
+        .expect("the first mixed entry should be retained");
+    let second = bucket
+        .entries
+        .iter()
+        .find(|entry| entry.source_storage_id == 40)
+        .expect("the second mixed entry should be retained");
+    assert_eq!(first.id, 13);
+    assert_eq!(first.content, "opaque candidate first");
+    assert_eq!(first.timestamp, "2026-12-23T12:34:56.790");
+    assert_eq!(second.id, 14);
+    assert_eq!(second.content, "opaque candidate second");
+    assert_eq!(second.timestamp, "2026-12-23T12:34:56.791");
+    assert_eq!(extracted.sequence_high_water, Some(14));
+    assert_eq!(extracted.synthesized_timestamps, 2);
+    assert_eq!(extracted.remapped_event_ids, 2);
+    assert_eq!(extracted.skipped_non_passsec_entries, 0);
+    assert_eq!(extracted.ignored_cross_module_relations, 5);
+}
+
+#[test]
+fn rejects_unknown_property_on_a_mixed_wiki_revision() {
+    let mut snapshot = mixed_passec_wiki_revision_snapshot();
+    snapshot.apply(Operation::PropertySet {
+        id: 41,
+        name: "unrelated".to_owned(),
+        value: Bson::String("unsupported".to_owned()),
+    });
+
+    let error = extract_legacy_passec_buckets(&snapshot)
+        .expect_err("only the known Wiki properties may be ignored in the PassSec projection");
+
+    assert_eq!(
+        error,
+        LegacyPassSecConversionError::InvalidEntry {
+            id: 41,
+            field: "unsupported property",
+        }
+    );
+}
+
+#[test]
+fn rejects_unmatched_wiki_revision_edge_on_a_mixed_passec_entry() {
+    let mut snapshot = mixed_passec_wiki_revision_snapshot();
+    snapshot.apply(Operation::TagAdded {
+        id: 43,
+        tag: "wiki".to_owned(),
+    });
+    snapshot.apply(Operation::TagAdded {
+        id: 43,
+        tag: "revision".to_owned(),
+    });
+    snapshot.apply(Operation::PropertySet {
+        id: 43,
+        name: "id".to_owned(),
+        value: Bson::String("different-doc".to_owned()),
+    });
+    snapshot.apply(Operation::RelationAdded {
+        source_id: 41,
+        target_id: 43,
+        relation: "revision".to_owned(),
+    });
+
+    let error = extract_legacy_passec_buckets(&snapshot)
+        .expect_err("unmatched revision relationships must remain unsupported");
+
+    assert_eq!(
+        error,
+        LegacyPassSecConversionError::UnsupportedRelation { id: 41 }
+    );
 }
 
 #[test]

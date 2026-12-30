@@ -84,6 +84,7 @@ pub fn extract_legacy_passec_buckets(
 ) -> Result<LegacyPassSecImportSnapshot, LegacyPassSecConversionError> {
     let bucket_ids = ids_with_tag(source, "passec-bucket");
     let mut entry_ids = ids_with_tag(source, "passec-entry");
+    let mut mixed_entry_ids = BTreeSet::new();
     let mut skipped_non_passsec_entries = 0;
     for id in entry_ids.clone() {
         let tags = &source.tags[&id];
@@ -95,9 +96,13 @@ pub fn extract_legacy_passec_buckets(
                 .and_then(nonzero_integer)
                 .is_some();
             if !valid_id {
-                entry_ids.remove(&id);
-                skipped_non_passsec_entries += 1;
-                continue;
+                if is_valid_mixed_wiki_revision_entry(source, id) {
+                    mixed_entry_ids.insert(id);
+                } else {
+                    entry_ids.remove(&id);
+                    skipped_non_passsec_entries += 1;
+                    continue;
+                }
             }
         }
     }
@@ -118,6 +123,15 @@ pub fn extract_legacy_passec_buckets(
         let tags = &source.tags[id];
         let valid_tags = if expected_tag == "passec-bucket" {
             tags.len() == 1
+        } else if mixed_entry_ids.contains(id) {
+            tags.iter().all(|tag| {
+                matches!(
+                    tag.as_str(),
+                    "passec-entry" | "wiki" | "revision" | "legacy" | "user-"
+                ) || tag
+                    .strip_prefix("user-")
+                    .is_some_and(|suffix| !suffix.is_empty())
+            })
         } else {
             tags.iter().all(|tag| {
                 matches!(
@@ -221,6 +235,12 @@ pub fn extract_legacy_passec_buckets(
                                 && tags.contains("wiki")
                                 && tags.contains("revision")
                         })))
+                || (entry_ids.contains(&relation.source_id)
+                    && mixed_entry_ids.contains(&relation.source_id)
+                    && matches!(relation.relation.as_str(), "owner" | "author")
+                    && target_tags.is_some_and(|tags| tags.contains("user")))
+                || (relation.relation == "revision"
+                    && valid_wiki_revision_relation(source, relation))
                 || (relation.relation == "remote"
                     && entry_ids.contains(&relation.source_id)
                     && target_tags.is_some_and(|tags| tags.contains("remote")))
@@ -245,6 +265,151 @@ pub fn extract_legacy_passec_buckets(
             });
         }
     }
+
+    let mut no_timestamp_anchor_entry_ids = BTreeSet::new();
+    for bucket_id in &bucket_ids {
+        let bucket_entry_ids = entry_ids
+            .iter()
+            .filter(|entry_id| {
+                parents
+                    .get(*entry_id)
+                    .is_some_and(|parent| parent == bucket_id)
+            })
+            .copied()
+            .collect::<Vec<_>>();
+        if !bucket_entry_ids.is_empty()
+            && bucket_entry_ids.iter().all(|entry_id| {
+                source
+                    .properties
+                    .get(entry_id)
+                    .and_then(|properties| properties.get("timestamp"))
+                    .is_none_or(|value| matches!(value, bson::Bson::Null))
+            })
+        {
+            no_timestamp_anchor_entry_ids.extend(bucket_entry_ids);
+        }
+    }
+    let eligible_entry_ids = entry_ids
+        .difference(&no_timestamp_anchor_entry_ids)
+        .copied()
+        .collect::<BTreeSet<_>>();
+    let mut ordering = Vec::with_capacity(eligible_entry_ids.len());
+    for storage_id in eligible_entry_ids
+        .iter()
+        .filter(|storage_id| !mixed_entry_ids.contains(storage_id))
+    {
+        let event_id = source
+            .properties
+            .get(storage_id)
+            .and_then(|properties| properties.get("id"))
+            .and_then(nonzero_integer)
+            .ok_or(LegacyPassSecConversionError::InvalidEntry {
+                id: *storage_id,
+                field: "id",
+            })?;
+        ordering.push((event_id, *storage_id));
+    }
+    ordering.sort();
+    let mut counts = BTreeMap::<u64, usize>::new();
+    for (event_id, _) in &ordering {
+        *counts.entry(*event_id).or_default() += 1;
+    }
+    let duplicate_event_id_groups = counts.values().filter(|count| **count > 1).count();
+    let mut assigned_ids = BTreeMap::new();
+    let mut remapped_event_ids = 0;
+    let mut additional_ids = 0_u64;
+    let mut start = 0;
+    while start < ordering.len() {
+        let source_id = ordering[start].0;
+        let end = ordering[start..]
+            .iter()
+            .position(|(id, _)| *id != source_id)
+            .map_or(ordering.len(), |offset| start + offset);
+        for (offset, (_, storage_id)) in ordering[start..end].iter().enumerate() {
+            let id = source_id
+                .checked_add(additional_ids)
+                .and_then(|id| id.checked_add(offset as u64))
+                .ok_or(LegacyPassSecConversionError::InvalidEntry {
+                    id: *storage_id,
+                    field: "ID range",
+                })?;
+            i64::try_from(id).map_err(|_| LegacyPassSecConversionError::InvalidEntry {
+                id: *storage_id,
+                field: "ID range",
+            })?;
+            if id != source_id {
+                remapped_event_ids += 1;
+            }
+            assigned_ids.insert(*storage_id, id);
+        }
+        additional_ids = additional_ids.checked_add((end - start - 1) as u64).ok_or(
+            LegacyPassSecConversionError::InvalidEntry {
+                id: ordering[start].1,
+                field: "ID range",
+            },
+        )?;
+        start = end;
+    }
+    let mut next_id = source
+        .number_sequences
+        .get("passec")
+        .copied()
+        .unwrap_or_default()
+        .max(assigned_ids.values().copied().max().unwrap_or_default());
+    let mut ordered_mixed_entry_ids = Vec::new();
+    for relation in &source.relation_order {
+        if relation.relation == "entry"
+            && bucket_ids.contains(&relation.source_id)
+            && eligible_entry_ids.contains(&relation.target_id)
+            && mixed_entry_ids.contains(&relation.target_id)
+        {
+            ordered_mixed_entry_ids.push(relation.target_id);
+        }
+    }
+    let ordered_mixed_entry_set = ordered_mixed_entry_ids
+        .iter()
+        .copied()
+        .collect::<BTreeSet<_>>();
+    let expected_mixed_entry_ids = eligible_entry_ids
+        .intersection(&mixed_entry_ids)
+        .copied()
+        .collect::<BTreeSet<_>>();
+    if ordered_mixed_entry_ids.len() != ordered_mixed_entry_set.len()
+        || ordered_mixed_entry_set != expected_mixed_entry_ids
+    {
+        let id = expected_mixed_entry_ids
+            .difference(&ordered_mixed_entry_set)
+            .next()
+            .copied()
+            .or_else(|| ordered_mixed_entry_ids.first().copied())
+            .unwrap_or_default();
+        return Err(LegacyPassSecConversionError::InvalidEntry {
+            id,
+            field: "bucket relation order",
+        });
+    }
+    for storage_id in ordered_mixed_entry_ids {
+        next_id = next_id
+            .checked_add(1)
+            .ok_or(LegacyPassSecConversionError::InvalidEntry {
+                id: storage_id,
+                field: "ID range",
+            })?;
+        i64::try_from(next_id).map_err(|_| LegacyPassSecConversionError::InvalidEntry {
+            id: storage_id,
+            field: "ID range",
+        })?;
+        assigned_ids.insert(storage_id, next_id);
+        remapped_event_ids += 1;
+    }
+    let assigned_high_water = assigned_ids.values().copied().max();
+    let sequence_high_water = source
+        .number_sequences
+        .get("passec")
+        .copied()
+        .into_iter()
+        .chain(assigned_high_water)
+        .max();
 
     let mut buckets = Vec::with_capacity(bucket_ids.len());
     let mut synthesized_timestamps = 0;
@@ -298,7 +463,12 @@ pub fn extract_legacy_passec_buckets(
             )?;
             let tags = &source.tags[entry_id];
             let has_remote_link = remote_link_entry_ids.contains(entry_id);
-            let allowed_foreign = if tags.contains("listitem") {
+            let allowed_foreign = if mixed_entry_ids.contains(entry_id) {
+                [
+                    "access", "acl", "body", "created", "html", "modified", "title",
+                ]
+                .as_slice()
+            } else if tags.contains("listitem") {
                 ["text", "orderIdx", "textHTML", "type"].as_slice()
             } else if tags.contains("file") {
                 [
@@ -329,12 +499,25 @@ pub fn extract_legacy_passec_buckets(
                     field: "unsupported property",
                 });
             }
-            let id = properties.get("id").and_then(nonzero_integer).ok_or(
-                LegacyPassSecConversionError::InvalidEntry {
-                    id: *entry_id,
-                    field: "id",
-                },
-            )?;
+            let id = if no_timestamp_anchor_entry_ids.contains(entry_id)
+                && mixed_entry_ids.contains(entry_id)
+            {
+                0
+            } else if no_timestamp_anchor_entry_ids.contains(entry_id) {
+                properties.get("id").and_then(nonzero_integer).ok_or(
+                    LegacyPassSecConversionError::InvalidEntry {
+                        id: *entry_id,
+                        field: "id",
+                    },
+                )?
+            } else {
+                assigned_ids.get(entry_id).copied().ok_or(
+                    LegacyPassSecConversionError::InvalidEntry {
+                        id: *entry_id,
+                        field: "id",
+                    },
+                )?
+            };
             let content = properties
                 .get("content")
                 .and_then(bson::Bson::as_str)
@@ -399,70 +582,6 @@ pub fn extract_legacy_passec_buckets(
             field: "bucket relation",
         });
     }
-    let mut ordering = buckets
-        .iter()
-        .flat_map(|bucket| {
-            bucket
-                .entries
-                .iter()
-                .map(|entry| (entry.id, entry.source_storage_id))
-        })
-        .collect::<Vec<_>>();
-    ordering.sort();
-    let mut counts = BTreeMap::<u64, usize>::new();
-    for (source_id, _) in &ordering {
-        *counts.entry(*source_id).or_default() += 1;
-    }
-    let duplicate_event_id_groups = counts.values().filter(|count| **count > 1).count();
-    let mut assigned_ids = BTreeMap::new();
-    let mut remapped_event_ids = 0;
-    let mut additional_ids = 0_u64;
-    let mut start = 0;
-    while start < ordering.len() {
-        let source_id = ordering[start].0;
-        let end = ordering[start..]
-            .iter()
-            .position(|(id, _)| *id != source_id)
-            .map_or(ordering.len(), |offset| start + offset);
-        for (offset, (_, storage_id)) in ordering[start..end].iter().enumerate() {
-            let id = source_id
-                .checked_add(additional_ids)
-                .and_then(|id| id.checked_add(offset as u64))
-                .ok_or(LegacyPassSecConversionError::InvalidEntry {
-                    id: *storage_id,
-                    field: "ID range",
-                })?;
-            i64::try_from(id).map_err(|_| LegacyPassSecConversionError::InvalidEntry {
-                id: *storage_id,
-                field: "ID range",
-            })?;
-            if id != source_id {
-                remapped_event_ids += 1;
-            }
-            assigned_ids.insert(*storage_id, id);
-        }
-        additional_ids = additional_ids.checked_add((end - start - 1) as u64).ok_or(
-            LegacyPassSecConversionError::InvalidEntry {
-                id: ordering[start].1,
-                field: "ID range",
-            },
-        )?;
-        start = end;
-    }
-    for bucket in &mut buckets {
-        for entry in &mut bucket.entries {
-            entry.id = assigned_ids[&entry.source_storage_id];
-        }
-        bucket.entries.sort_by_key(|entry| entry.id);
-    }
-    let assigned_high_water = assigned_ids.values().copied().max();
-    let sequence_high_water = source
-        .number_sequences
-        .get("passec")
-        .copied()
-        .into_iter()
-        .chain(assigned_high_water)
-        .max();
     buckets.sort_by_key(|bucket| bucket.id);
     Ok(LegacyPassSecImportSnapshot {
         buckets,
@@ -623,6 +742,103 @@ fn has_tag(source: &LegacyEntityStorageSnapshot, id: u64, wanted: &str) -> bool 
         .tags
         .get(&id)
         .is_some_and(|tags| tags.contains(wanted))
+}
+
+fn is_valid_mixed_wiki_revision_entry(source: &LegacyEntityStorageSnapshot, id: u64) -> bool {
+    let Some(tags) = source.tags.get(&id) else {
+        return false;
+    };
+    if !tags.contains("passec-entry") || !tags.contains("wiki") || !tags.contains("revision") {
+        return false;
+    }
+    let Some(properties) = source.properties.get(&id) else {
+        return false;
+    };
+    if !matches!(properties.get("id"), Some(bson::Bson::String(value)) if !value.is_empty())
+        || !properties.get("content").is_some_and(
+            |value| matches!(value, bson::Bson::String(content) if content.len() <= 1_000_000),
+        )
+    {
+        return false;
+    }
+    let bucket_parent_count = source
+        .relations
+        .iter()
+        .filter(|relation| {
+            relation.target_id == id
+                && relation.relation == "entry"
+                && has_tag(source, relation.source_id, "passec-bucket")
+        })
+        .count();
+    bucket_parent_count == 1 && matching_page_parent_count(source, id) == 1
+}
+
+fn matching_page_parent_count(source: &LegacyEntityStorageSnapshot, revision_id: u64) -> usize {
+    let page_id = source
+        .properties
+        .get(&revision_id)
+        .and_then(|properties| properties.get("id"))
+        .and_then(bson::Bson::as_str);
+    let Some(page_id) = page_id.filter(|page_id| !page_id.is_empty()) else {
+        return 0;
+    };
+    source
+        .relations
+        .iter()
+        .filter(|relation| {
+            relation.target_id == revision_id
+                && relation.relation == "revision"
+                && source
+                    .tags
+                    .get(&relation.source_id)
+                    .is_some_and(|tags| tags.contains("wiki") && !tags.contains("revision"))
+                && source
+                    .properties
+                    .get(&relation.source_id)
+                    .and_then(|properties| properties.get("id"))
+                    .and_then(bson::Bson::as_str)
+                    == Some(page_id)
+        })
+        .count()
+}
+
+fn valid_wiki_revision_relation(
+    source: &LegacyEntityStorageSnapshot,
+    relation: &keel_core::LegacyEntityStorageRelation,
+) -> bool {
+    if relation.relation != "revision" || relation.source_id == relation.target_id {
+        return false;
+    }
+    let Some(source_tags) = source.tags.get(&relation.source_id) else {
+        return false;
+    };
+    let Some(target_tags) = source.tags.get(&relation.target_id) else {
+        return false;
+    };
+    let source_is_page = source_tags.contains("wiki") && !source_tags.contains("revision");
+    let source_is_revision = source_tags.contains("wiki") && source_tags.contains("revision");
+    if !(source_is_page || source_is_revision)
+        || !target_tags.contains("wiki")
+        || !target_tags.contains("revision")
+    {
+        return false;
+    }
+    let source_id = source
+        .properties
+        .get(&relation.source_id)
+        .and_then(|properties| properties.get("id"))
+        .and_then(bson::Bson::as_str);
+    let target_id = source
+        .properties
+        .get(&relation.target_id)
+        .and_then(|properties| properties.get("id"))
+        .and_then(bson::Bson::as_str);
+    source_id.is_some_and(|source_id| {
+        !source_id.is_empty()
+            && Some(source_id) == target_id
+            && matching_page_parent_count(source, relation.target_id) == 1
+            && (!source_is_revision || matching_page_parent_count(source, relation.source_id) == 1)
+    })
 }
 
 fn nonzero_integer(value: &bson::Bson) -> Option<u64> {
