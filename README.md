@@ -10,6 +10,10 @@ Password-entry events are encrypted in the browser before they are sent to the s
 
 `module_definition()` registers the module with a site composition. Reads require `passec.read`; writes require `passec.edit`. The UI menu and page routes are declared in `keel.mod.yaml`, while backend API routes are in `src/api.rs`. This is a separate Cargo package with a local path dependency on `../../core`.
 
+## Configuration variables
+
+PassSec has no module-specific resource-budget environment variable yet. The shared planned limits include `KEEL_HTTP_MAX_IN_FLIGHT=256`, `KEEL_HTTP_BODY_LIMIT_BYTES=2097152`, and `KEEL_DB_MAX_CONNECTIONS=8`, but they are not currently read or enforced. Preserve the existing PassSec import transport allowance of 32 MiB; the shared 16 MiB large-body tier must not silently lower it. Existing nested-JSON, event-count, and per-event validations remain distinct. See the co-located Keel checkout's `docs/RESOURCE-BUDGETS.md` for the shared proposal.
+
 ## Development and tests
 
 Run from this package directory:
