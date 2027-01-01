@@ -66,3 +66,49 @@ test("empty legacy bucket unlocks without claiming that the key was verified", a
   assert.equal(unlocked.legacy, true);
   assert.deepEqual(unlocked.events, []);
 });
+
+test("legacy unlock keeps the full ledger and reports undecryptable events when some decrypt", async () => {
+  const events = [
+    { id: 1, content: encryptEvent({ type: "new", id: "pw-1", password: "secret" }, key) },
+    { id: 2, content: encryptEvent({ type: "new", id: "pw-2", password: "other key" }, "different key") },
+  ];
+
+  const unlocked = await unlockEventLedger(events, key, null);
+
+  assert.equal(unlocked.legacy, true);
+  assert.equal(unlocked.partial, true);
+  assert.equal(unlocked.skippedCount, 1);
+  assert.equal(unlocked.events.length, 2);
+  assert.equal(unlocked.events[0].decrypted.password, "secret");
+  assert.equal(unlocked.events[1].decrypted, undefined);
+});
+
+test("legacy partial unlock retains skipped event IDs as the sync cursor", async () => {
+  const events = [
+    { id: 8, content: encryptEvent({ type: "new", id: "pw-1", password: "secret" }, key) },
+    { id: 19, content: encryptEvent({ type: "new", id: "pw-2", password: "other key" }, "different key") },
+  ];
+
+  const unlocked = await unlockEventLedger(events, key, null);
+  const lastObservedId = unlocked.events.reduce((max, event) => Math.max(max, event.id), 0);
+
+  assert.equal(lastObservedId, 19);
+  assert.deepEqual(replayPasswordRows(unlocked.events).map(row => row.password), ["secret"]);
+});
+
+test("legacy unlock still rejects when no event can be decrypted", async () => {
+  const events = [{ id: 1, content: encryptEvent({ type: "new", id: "pw-1", password: "secret" }, "different key") }];
+
+  await assert.rejects(unlockEventLedger(events, key, null), /Could not decrypt the full history/);
+});
+
+test("verified bucket unlock remains strict when any event cannot be decrypted", async () => {
+  const { createKeyVerifier } = await import("../www/libs/passec/key-verifier.mjs");
+  const keyVerifier = await createKeyVerifier(key);
+  const events = [
+    { id: 1, content: encryptEvent({ type: "new", id: "pw-1", password: "secret" }, key) },
+    { id: 2, content: encryptEvent({ type: "new", id: "pw-2", password: "other key" }, "different key") },
+  ];
+
+  await assert.rejects(unlockEventLedger(events, key, keyVerifier), /event history could not be read/i);
+});

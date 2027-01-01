@@ -25,3 +25,10 @@ test("PassSec lists keep the action bar, password filters, and shared tables", (
   assert.match(source, /readCachedBucketKey\(localStorage, this\.bucket\.id\)/);
   assert.match(source, /#unlock-key-label\{white-space:nowrap\}/);
 });
+
+test("partial legacy unlock is visibly read-only and cannot enroll a verifier", () => {
+  assert.match(source, /this\.partialUnlock/);
+  assert.match(source, /Partial legacy unlock:/);
+  assert.match(source, /if \(this\.partialUnlock\) return;/);
+  assert.match(source, /if \(this\.partialUnlock\) throw new Error\("Partial legacy bucket is read-only\."\);/);
+});

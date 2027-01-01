@@ -41,18 +41,34 @@ export function decryptEventLedger(events, key) {
 }
 
 export async function unlockEventLedger(events, key, keyVerifier) {
+  if (!Array.isArray(events) || typeof key !== "string" || !key) {
+    throw new TypeError("A bucket key and complete event list are required");
+  }
   if (keyVerifier && !(await verifyKey(key, keyVerifier))) {
     throw new Error("Incorrect bucket password.");
   }
-  let decrypted;
-  try {
-    decrypted = decryptEventLedger(events, key);
-  } catch {
-    throw new Error(keyVerifier
-      ? "The key check passed, but the event history could not be read."
-      : "Could not decrypt the full history. Check the key; no partial data was opened.");
+  if (keyVerifier) {
+    try {
+      return { events: decryptEventLedger(events, key), legacy: false, partial: false, skippedCount: 0 };
+    } catch {
+      throw new Error("The key check passed, but the event history could not be read.");
+    }
   }
-  return { events: decrypted, legacy: !keyVerifier };
+
+  const decrypted = [];
+  let skippedCount = 0;
+  for (const event of events) {
+    try {
+      decrypted.push({ ...event, decrypted: decryptEventLedger([event], key)[0].decrypted });
+    } catch {
+      decrypted.push(event);
+      skippedCount += 1;
+    }
+  }
+  if (events.length > 0 && skippedCount === events.length) {
+    throw new Error("Could not decrypt the full history. Check the key; no partial data was opened.");
+  }
+  return { events: decrypted, legacy: true, partial: skippedCount > 0, skippedCount };
 }
 
 export function replayPasswordRows(events) {
@@ -60,7 +76,7 @@ export function replayPasswordRows(events) {
   const seen = new Set();
   for (const event of events) {
     const item = event.decrypted;
-    if (!item) throw new TypeError("Event ledger must be fully decrypted before replay");
+    if (!item) continue;
     if (item.type === "new") {
       if (seen.has(item.id)) continue;
       seen.add(item.id);
