@@ -12,7 +12,7 @@ Password-entry events are encrypted in the browser before they are sent to the s
 
 ## Configuration variables
 
-PassSec has no module-specific resource-budget environment variable yet. The shared planned limits include `KEEL_HTTP_MAX_IN_FLIGHT=256`, `KEEL_HTTP_BODY_LIMIT_BYTES=2097152`, and `KEEL_DB_MAX_CONNECTIONS=8`, but they are not currently read or enforced. Preserve the existing PassSec import transport allowance of 32 MiB; the shared 16 MiB large-body tier must not silently lower it. Existing nested-JSON, event-count, and per-event validations remain distinct. See the co-located Keel checkout's `docs/RESOURCE-BUDGETS.md` for the shared proposal.
+PassSec has no module-specific resource-budget variable. Core enforces the shared request, buffered-body, and database-pool budgets; this import route retains its explicit 32 MiB transport cap, above the ordinary 2 MiB body limit. The separate nested-JSON, event-count, and per-event validations remain in force. The 16 MiB designated large-body tier does not replace this route-local cap. Full shared defaults and remaining production-profile checks are in the co-located Keel checkout's `docs/RESOURCE-BUDGETS.md`.
 
 ## Development and tests
 
