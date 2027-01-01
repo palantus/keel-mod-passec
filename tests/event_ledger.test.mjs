@@ -81,6 +81,7 @@ test("legacy unlock keeps the full ledger and reports undecryptable events when 
   assert.equal(unlocked.events.length, 2);
   assert.equal(unlocked.events[0].decrypted.password, "secret");
   assert.equal(unlocked.events[1].decrypted, undefined);
+  assert.equal(unlocked.events[1].content, events[1].content);
 });
 
 test("legacy partial unlock retains skipped event IDs as the sync cursor", async () => {
